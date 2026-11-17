@@ -134,7 +134,7 @@ export const settingsModule = {
                             <input type="url" class="promo-tpl-img" id="promo-img-${index}" value="${tpl.imageUrl || ''}" placeholder="Sem anexo..." style="flex: 1; min-width: 0; padding: 8px 12px; border: none; outline: none; font-size: 12px; color: var(--text-muted); background: transparent; text-overflow: ellipsis; white-space: nowrap; overflow: hidden;" readonly oninput="app.updateLivePreview(this.parentElement.parentElement.previousElementSibling.value, this.value)">
                             <button type="button" class="btn-icon" style="color: #EF4444; font-size: 14px; padding: 4px; display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 4px; background: transparent; border: none; cursor: pointer;" onclick="app.removeTemplateImage('promo-img-${index}')" title="Remover anexo"><i class="fas fa-trash"></i></button>
                         </div>
-                        <input type="file" id="promo-file-${index}" accept="image/*" style="display: none;" onchange="app.uploadTemplateImage(event, 'promo-img-${index}')">
+                        <input type="file" id="promo-file-${index}" accept="image/*,application/pdf,.pdf,.doc,.docx,video/*" style="display: none;" onchange="app.uploadTemplateImage(event, 'promo-img-${index}')">
                     </div>
                 </div>
             `;

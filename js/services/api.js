@@ -50,27 +50,73 @@ export const apiModule = {
             if (imageUrl && imageUrl.trim() !== '') {
                 finalMediaPayload = imageUrl.trim();
             }
+
+            let effectiveMediaType = mediaType || 'image';
+            let fileExt = '';
+            let fileName = 'Catalogo.pdf';
+
+            if (finalMediaPayload !== '') {
+                let cleanPath = finalMediaPayload.split('?')[0];
+                try { cleanPath = decodeURIComponent(cleanPath); } catch (e) {}
+                const extMatch = cleanPath.match(/\.([a-zA-Z0-9]+)$/);
+                fileExt = extMatch ? extMatch[1].toLowerCase() : '';
+                const rawName = cleanPath.split('/').pop();
+                if (rawName) {
+                    fileName = rawName.replace(/^\d+_/, '');
+                } else if (fileExt) {
+                    fileName = `Anexo.${fileExt}`;
+                }
+
+                const docExts = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'txt', 'ppt', 'pptx', 'zip', 'rar'];
+                const videoExts = ['mp4', 'mov', 'avi', 'webm', 'mkv', '3gp'];
+
+                if (docExts.includes(fileExt) || mediaType === 'document' || mediaType === 'pdf') {
+                    effectiveMediaType = 'document';
+                } else if (videoExts.includes(fileExt) || mediaType === 'video') {
+                    effectiveMediaType = 'video';
+                } else {
+                    effectiveMediaType = 'image';
+                }
+            }
             
             if(provider === 'evolution') {
                 if (finalMediaPayload !== '') {
                     finalUrl = finalUrl.replace('/sendText', '/sendMedia');
+                    const mediaMsg = { 
+                        mediatype: effectiveMediaType, 
+                        caption: message, 
+                        media: finalMediaPayload 
+                    };
+                    if (effectiveMediaType === 'document') {
+                        mediaMsg.fileName = fileName;
+                        if (fileExt === 'pdf') mediaMsg.mimetype = 'application/pdf';
+                    }
                     body = { 
                         number: destPhone, 
-                        mediaMessage: { 
-                            mediatype: mediaType === 'video' ? "video" : "image", 
-                            caption: message, 
-                            media: finalMediaPayload 
-                        } 
+                        mediaMessage: mediaMsg
                     };
                 } else {
                     body = { number: destPhone, textMessage: { text: message } };
                 }
             } else if (provider === 'zapi' || provider === 'meumotor') {
                 if (finalMediaPayload !== '') {
-                    const endpoint = mediaType === 'video' ? '/send-video' : '/send-image';
-                    const key = mediaType === 'video' ? 'video' : 'image';
-                    finalUrl = finalUrl.replace('/send-text', '').replace(/\/$/, '') + endpoint;
-                    body = { phone: destPhone, [key]: finalMediaPayload, caption: message, message: message }; 
+                    if (effectiveMediaType === 'document') {
+                        const docExt = fileExt || 'pdf';
+                        const docEndpoint = provider === 'meumotor' ? '/send-document' : `/send-document/${docExt}`;
+                        finalUrl = finalUrl.replace('/send-text', '').replace(/\/$/, '') + docEndpoint;
+                        body = { 
+                            phone: destPhone, 
+                            document: finalMediaPayload, 
+                            fileName: fileName, 
+                            caption: message, 
+                            message: message 
+                        };
+                    } else {
+                        const endpoint = effectiveMediaType === 'video' ? '/send-video' : '/send-image';
+                        const key = effectiveMediaType === 'video' ? 'video' : 'image';
+                        finalUrl = finalUrl.replace('/send-text', '').replace(/\/$/, '') + endpoint;
+                        body = { phone: destPhone, [key]: finalMediaPayload, caption: message, message: message }; 
+                    }
                 } else {
                     body = { phone: destPhone, message: message };
                     if (!finalUrl.endsWith('/send-text')) {
