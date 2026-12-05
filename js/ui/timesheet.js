@@ -2,11 +2,13 @@ import { firebase, db } from '../config/firebase.js';
 
 export const timesheetModule = {
     timesheetConfig: {
-        defaultWeekdayHours: 8,
-        defaultSaturdayHours: 4,
+        defaultWeekdayHours: '08:00',
+        defaultSaturdayHours: '04:00',
+        monthlyDivisor: 220,
         toleranceMinutes: 10,
         defaultOvertimePercent: 50,
         sundayOvertimePercent: 100,
+        compensateDeficits: true,
         managersCanView: true,
         managersCanSeeValues: true
     },
@@ -398,22 +400,63 @@ export const timesheetModule = {
         return `${sign}${String(h).padStart(2, '0')}h ${String(m).padStart(2, '0')}m`;
     },
 
+    hoursValueToMinutes(val, fallbackMinutes = 0) {
+        if (val === null || val === undefined || val === '') return fallbackMinutes;
+        if (typeof val === 'string') {
+            const trimmed = val.trim();
+            if (!trimmed) return fallbackMinutes;
+            if (trimmed.includes(':')) {
+                const parsed = this.parseTimeToMinutes(trimmed);
+                return parsed !== null ? parsed : fallbackMinutes;
+            }
+            const num = parseFloat(trimmed.replace(',', '.'));
+            return isNaN(num) ? fallbackMinutes : Math.round(num * 60);
+        }
+        if (typeof val === 'number' && !isNaN(val)) {
+            return Math.round(val * 60);
+        }
+        return fallbackMinutes;
+    },
+
+    hoursValueToHHMM(val) {
+        if (val === null || val === undefined || val === '') return '';
+        const mins = this.hoursValueToMinutes(val, null);
+        if (mins === null || isNaN(mins) || mins < 0) return '';
+        const clamped = Math.min(mins, 23 * 60 + 59);
+        const h = Math.floor(clamped / 60);
+        const m = clamped % 60;
+        return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+    },
+
     getUserTimesheetRates(userObj) {
         const cfg = this.timesheetConfig || {};
-        const weekdayHours = (userObj && userObj.weekdayHours !== undefined && userObj.weekdayHours !== null && userObj.weekdayHours !== '')
-            ? parseFloat(userObj.weekdayHours) : (parseFloat(cfg.defaultWeekdayHours) || 8);
-        const saturdayHours = (userObj && userObj.saturdayHours !== undefined && userObj.saturdayHours !== null && userObj.saturdayHours !== '')
-            ? parseFloat(userObj.saturdayHours) : (parseFloat(cfg.defaultSaturdayHours) || 4);
+        const defaultWeekdayMinutes = this.hoursValueToMinutes(cfg.defaultWeekdayHours, 8 * 60);
+        const defaultSaturdayMinutes = this.hoursValueToMinutes(cfg.defaultSaturdayHours, 4 * 60);
+        const weekdayMinutes = (userObj && userObj.weekdayHours !== undefined && userObj.weekdayHours !== null && userObj.weekdayHours !== '')
+            ? this.hoursValueToMinutes(userObj.weekdayHours, defaultWeekdayMinutes) : defaultWeekdayMinutes;
+        const saturdayMinutes = (userObj && userObj.saturdayHours !== undefined && userObj.saturdayHours !== null && userObj.saturdayHours !== '')
+            ? this.hoursValueToMinutes(userObj.saturdayHours, defaultSaturdayMinutes) : defaultSaturdayMinutes;
         const salary = (userObj && userObj.salary) ? parseFloat(userObj.salary) : 0;
         const customHourly = (userObj && userObj.hourlyRate) ? parseFloat(userObj.hourlyRate) : 0;
-        // Padrão 44h semanais = 220 horas mensais
-        const baseHourlyRate = customHourly > 0 ? customHourly : (salary > 0 ? salary / 220 : 0);
+        const monthlyDivisor = parseFloat(cfg.monthlyDivisor) || 220;
+        const baseHourlyRate = customHourly > 0 ? customHourly : (salary > 0 ? salary / monthlyDivisor : 0);
         const overtimePercent = (userObj && userObj.overtimePercent !== undefined && userObj.overtimePercent !== null && userObj.overtimePercent !== '')
             ? parseFloat(userObj.overtimePercent) : (parseFloat(cfg.defaultOvertimePercent) ?? 50);
         const sundayPercent = parseFloat(cfg.sundayOvertimePercent) ?? 100;
         const toleranceMinutes = parseInt(cfg.toleranceMinutes ?? 10, 10) || 0;
 
-        return { weekdayHours, saturdayHours, salary, baseHourlyRate, overtimePercent, sundayPercent, toleranceMinutes };
+        return {
+            weekdayMinutes,
+            saturdayMinutes,
+            weekdayHours: weekdayMinutes / 60,
+            saturdayHours: saturdayMinutes / 60,
+            monthlyDivisor,
+            salary,
+            baseHourlyRate,
+            overtimePercent,
+            sundayPercent,
+            toleranceMinutes
+        };
     },
 
     calculateDayMetrics(record, userObj) {
@@ -426,10 +469,10 @@ export const timesheetModule = {
             dayOfWeek = new Date(y, m - 1, d).getDay(); // 0=Dom, 6=Sab
         }
 
-        let expectedMinutes = rates.weekdayHours * 60;
+        let expectedMinutes = rates.weekdayMinutes;
         let isHolidayOrSunday = false;
         if (dayOfWeek === 6) {
-            expectedMinutes = rates.saturdayHours * 60;
+            expectedMinutes = rates.saturdayMinutes;
         } else if (dayOfWeek === 0 || statusNote === 'feriado') {
             expectedMinutes = 0;
             isHolidayOrSunday = true;
@@ -529,9 +572,12 @@ export const timesheetModule = {
             });
         }
 
+        const displayOvertime = this.timesheetConfig?.compensateDeficits !== false
+            ? Math.max(0, totalOvertime - totalDeficit)
+            : totalOvertime;
         const setEl = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
         setEl('ts-my-total-worked', this.formatMinutes(totalWorked));
-        setEl('ts-my-total-overtime', this.formatMinutes(totalOvertime, true));
+        setEl('ts-my-total-overtime', this.formatMinutes(displayOvertime, true));
         setEl('ts-my-total-balance', this.formatMinutes(totalOvertime - totalDeficit, true));
     },
 
@@ -613,6 +659,33 @@ export const timesheetModule = {
         }
     },
 
+    computeUserPeriodTotals(agg, userObj) {
+        const compensate = this.timesheetConfig?.compensateDeficits !== false;
+        if (!compensate) {
+            return {
+                netOvertime: agg.overtime,
+                payableOvertimeValue: agg.rawOvertimeValue
+            };
+        }
+        const rates = this.getUserTimesheetRates(userObj);
+        // Compensa primeiro as horas extras normais e, se ainda sobrar débito, compensa domingos/feriados
+        const normalOt = agg.normalOvertime || 0;
+        const sundayOt = agg.sundayOvertime || 0;
+        const deficit = agg.deficit || 0;
+
+        const netNormalOt = Math.max(0, normalOt - deficit);
+        const remDeficit = Math.max(0, deficit - normalOt);
+        const netSundayOt = Math.max(0, sundayOt - remDeficit);
+
+        const normalVal = (netNormalOt / 60) * rates.baseHourlyRate * (1 + rates.overtimePercent / 100);
+        const sundayVal = (netSundayOt / 60) * rates.baseHourlyRate * (1 + rates.sundayPercent / 100);
+
+        return {
+            netOvertime: netNormalOt + netSundayOt,
+            payableOvertimeValue: normalVal + sundayVal
+        };
+    },
+
     renderTeamTimesheetDashboard(records, users, selectedStore, selectedUserId) {
         const showValues = this.canCurrentUserSeeTimesheetValues();
         const isAdmin = this.currentUserProfile?.role === 'admin';
@@ -636,20 +709,23 @@ export const timesheetModule = {
             const m = this.calculateDayMetrics(rec, userObj);
 
             grandWorked += m.workedMinutes;
-            grandOvertime += m.overtimeMinutes;
             grandDeficit += m.deficitMinutes;
-            grandOvertimeValue += m.overtimeValue;
 
             if (!byUser[rec.userId]) {
                 byUser[rec.userId] = {
                     userId: rec.userId,
+                    userObj,
                     userName: userObj.name || rec.userName || 'Sem nome',
                     storeId: userObj.storeId || rec.storeId || 'loja_1',
                     days: 0,
                     worked: 0,
                     overtime: 0,
+                    normalOvertime: 0,
+                    sundayOvertime: 0,
                     deficit: 0,
+                    rawOvertimeValue: 0,
                     overtimeValue: 0,
+                    netOvertime: 0,
                     incompleteDays: 0
                 };
             }
@@ -657,9 +733,19 @@ export const timesheetModule = {
             agg.days += 1;
             agg.worked += m.workedMinutes;
             agg.overtime += m.overtimeMinutes;
+            if (m.isHolidayOrSunday) agg.sundayOvertime += m.overtimeMinutes;
+            else agg.normalOvertime += m.overtimeMinutes;
             agg.deficit += m.deficitMinutes;
-            agg.overtimeValue += m.overtimeValue;
+            agg.rawOvertimeValue += m.overtimeValue;
             if (m.incomplete) agg.incompleteDays += 1;
+        });
+
+        Object.values(byUser).forEach(agg => {
+            const periodTotals = this.computeUserPeriodTotals(agg, agg.userObj);
+            agg.netOvertime = periodTotals.netOvertime;
+            agg.overtimeValue = periodTotals.payableOvertimeValue;
+            grandOvertime += agg.netOvertime;
+            grandOvertimeValue += agg.overtimeValue;
         });
 
         // KPIs
@@ -869,30 +955,48 @@ export const timesheetModule = {
 
     // --- CONFIGURAÇÕES GLOBAIS E POR COLABORADOR (SOMENTE ADMIN) ---
 
+    updateTimesheetDivisorInfo() {
+        const infoEl = document.getElementById('ts-cfg-divisor-info');
+        if (!infoEl) return;
+        const divisor = parseFloat(this.timesheetConfig?.monthlyDivisor) || 220;
+        const weekly = Math.round((divisor / 5) * 10) / 10;
+        const weeklyStr = String(weekly).replace('.', ',');
+        infoEl.innerHTML = `O cálculo da hora normal usa <strong>Salário / ${divisor}h</strong> (equivalente a <strong>${weeklyStr}h semanais</strong> — ajustável em <em>Divisor Mensal</em> acima). Deixe os campos de jornada/adicional em branco para usar a regra geral.`;
+    },
+
     populateTimesheetConfigForm() {
         const cfg = this.timesheetConfig || {};
         const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
         const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
 
-        setVal('ts-cfg-weekday', cfg.defaultWeekdayHours ?? 8);
-        setVal('ts-cfg-saturday', cfg.defaultSaturdayHours ?? 4);
+        setVal('ts-cfg-weekday', this.hoursValueToHHMM(cfg.defaultWeekdayHours) || '08:00');
+        setVal('ts-cfg-saturday', this.hoursValueToHHMM(cfg.defaultSaturdayHours) || '04:00');
+        setVal('ts-cfg-monthly-divisor', cfg.monthlyDivisor ?? 220);
         setVal('ts-cfg-tolerance', cfg.toleranceMinutes ?? 10);
         setVal('ts-cfg-ot-percent', cfg.defaultOvertimePercent ?? 50);
         setVal('ts-cfg-sun-percent', cfg.sundayOvertimePercent ?? 100);
+        setChk('ts-cfg-compensate-deficits', cfg.compensateDeficits !== false);
         setChk('ts-cfg-managers-view', cfg.managersCanView !== false);
         setChk('ts-cfg-managers-values', cfg.managersCanSeeValues !== false);
+        this.updateTimesheetDivisorInfo();
     },
 
     async saveTimesheetGlobalConfig(event) {
         if (event) event.preventDefault();
         if (this.currentUserProfile?.role !== 'admin') return;
 
+        const wdVal = document.getElementById('ts-cfg-weekday')?.value || '08:00';
+        const satVal = document.getElementById('ts-cfg-saturday')?.value || '04:00';
+        const divisorVal = parseFloat(document.getElementById('ts-cfg-monthly-divisor')?.value) || 220;
+
         const newCfg = {
-            defaultWeekdayHours: parseFloat(document.getElementById('ts-cfg-weekday').value) || 8,
-            defaultSaturdayHours: parseFloat(document.getElementById('ts-cfg-saturday').value) || 4,
+            defaultWeekdayHours: wdVal,
+            defaultSaturdayHours: satVal,
+            monthlyDivisor: divisorVal,
             toleranceMinutes: parseInt(document.getElementById('ts-cfg-tolerance').value, 10) || 0,
             defaultOvertimePercent: parseFloat(document.getElementById('ts-cfg-ot-percent').value) ?? 50,
             sundayOvertimePercent: parseFloat(document.getElementById('ts-cfg-sun-percent').value) ?? 100,
+            compensateDeficits: !!document.getElementById('ts-cfg-compensate-deficits')?.checked,
             managersCanView: !!document.getElementById('ts-cfg-managers-view').checked,
             managersCanSeeValues: !!document.getElementById('ts-cfg-managers-values').checked,
             updatedAt: new Date().toISOString()
@@ -901,6 +1005,8 @@ export const timesheetModule = {
         try {
             await db.collection('settings').doc('timesheet_config').set(newCfg, { merge: true });
             this.timesheetConfig = { ...this.timesheetConfig, ...newCfg };
+            this.updateTimesheetDivisorInfo();
+            this.renderTimesheetUsersConfigTable();
             if (typeof this.showToast === 'function') this.showToast('Regras de ponto salvas com sucesso!', 'success');
         } catch (e) {
             console.error('Erro ao salvar configurações de ponto:', e);
@@ -914,13 +1020,16 @@ export const timesheetModule = {
         const users = await this.ensureTimesheetUsersLoaded();
         tbody.innerHTML = '';
 
+        const defaultWdLabel = this.hoursValueToHHMM(this.timesheetConfig?.defaultWeekdayHours) || '08:00';
+        const defaultSatLabel = this.hoursValueToHHMM(this.timesheetConfig?.defaultSaturdayHours) || '04:00';
+
         users.sort((a, b) => (a.name || '').localeCompare(b.name || '')).forEach(u => {
             const roleLabel = u.role === 'admin' ? 'Admin' : (u.role === 'manager' ? 'Gerente' : 'Consultor');
             const storeLabel = u.storeId === 'loja_2' ? 'Loja 2' : (u.storeId === 'all' ? 'Global' : 'Loja 1');
             const salary = u.salary || '';
             const otPerc = u.overtimePercent !== undefined && u.overtimePercent !== null ? u.overtimePercent : '';
-            const wdHours = u.weekdayHours !== undefined && u.weekdayHours !== null ? u.weekdayHours : '';
-            const satHours = u.saturdayHours !== undefined && u.saturdayHours !== null ? u.saturdayHours : '';
+            const wdHours = this.hoursValueToHHMM(u.weekdayHours);
+            const satHours = this.hoursValueToHHMM(u.saturdayHours);
             const canView = u.canViewTimesheet !== false;
 
             const tr = document.createElement('tr');
@@ -928,8 +1037,8 @@ export const timesheetModule = {
                 <td><strong>${u.name || u.email}</strong><br><small style="color:var(--text-muted);">${roleLabel} &bull; ${storeLabel}</small></td>
                 <td><input type="number" id="ts-u-sal-${u.id}" value="${salary}" placeholder="Ex: 1800" step="0.01" min="0" style="width:105px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px;"></td>
                 <td><input type="number" id="ts-u-ot-${u.id}" value="${otPerc}" placeholder="${this.timesheetConfig.defaultOvertimePercent}%" step="1" min="0" style="width:72px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px;"></td>
-                <td><input type="number" id="ts-u-wd-${u.id}" value="${wdHours}" placeholder="${this.timesheetConfig.defaultWeekdayHours}h" step="0.5" min="0" max="24" style="width:68px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px;"></td>
-                <td><input type="number" id="ts-u-sat-${u.id}" value="${satHours}" placeholder="${this.timesheetConfig.defaultSaturdayHours}h" step="0.5" min="0" max="24" style="width:68px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px;"></td>
+                <td><input type="time" id="ts-u-wd-${u.id}" value="${wdHours}" title="Em branco usa a regra geral (${defaultWdLabel})" style="width:104px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px;"></td>
+                <td><input type="time" id="ts-u-sat-${u.id}" value="${satHours}" title="Em branco usa a regra geral (${defaultSatLabel})" style="width:104px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px;"></td>
                 <td style="text-align:center;">
                     ${u.role === 'manager'
                         ? `<label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; font-size:12px;">
@@ -959,8 +1068,8 @@ export const timesheetModule = {
         const updateData = {
             salary: salVal !== '' ? parseFloat(salVal) : null,
             overtimePercent: otVal !== '' ? parseFloat(otVal) : null,
-            weekdayHours: wdVal !== '' ? parseFloat(wdVal) : null,
-            saturdayHours: satVal !== '' ? parseFloat(satVal) : null
+            weekdayHours: wdVal !== '' ? wdVal : null,
+            saturdayHours: satVal !== '' ? satVal : null
         };
         if (permEl) {
             updateData.canViewTimesheet = !!permEl.checked;
@@ -1029,13 +1138,23 @@ export const timesheetModule = {
 
         let rowsHtml = '';
         let totalWorked = 0, totalOt = 0, totalVal = 0;
+        const byUserPrint = {};
 
         records.forEach(rec => {
-            const u = users.find(x => x.id === rec.userId) || { name: rec.userName };
+            const u = users.find(x => x.id === rec.userId) || { id: rec.userId, name: rec.userName };
             const m = this.calculateDayMetrics(rec, u);
             totalWorked += m.workedMinutes;
-            totalOt += m.overtimeMinutes;
-            totalVal += m.overtimeValue;
+
+            if (!byUserPrint[rec.userId]) {
+                byUserPrint[rec.userId] = { userObj: u, overtime: 0, normalOvertime: 0, sundayOvertime: 0, deficit: 0, rawOvertimeValue: 0 };
+            }
+            const agg = byUserPrint[rec.userId];
+            agg.overtime += m.overtimeMinutes;
+            if (m.isHolidayOrSunday) agg.sundayOvertime += m.overtimeMinutes;
+            else agg.normalOvertime += m.overtimeMinutes;
+            agg.deficit += m.deficitMinutes;
+            agg.rawOvertimeValue += m.overtimeValue;
+
             const [y, mo, d] = (rec.date || '').split('-');
             rowsHtml += `
                 <tr>
@@ -1047,6 +1166,12 @@ export const timesheetModule = {
                     ${showValues ? `<td>R$ ${m.overtimeValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>` : ''}
                 </tr>
             `;
+        });
+
+        Object.values(byUserPrint).forEach(agg => {
+            const t = this.computeUserPeriodTotals(agg, agg.userObj);
+            totalOt += t.netOvertime;
+            totalVal += t.payableOvertimeValue;
         });
 
         const win = window.open('', '_blank');
