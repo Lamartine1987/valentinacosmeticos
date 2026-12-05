@@ -316,7 +316,11 @@ export const apiModule = {
             if (this.user && this.currentUserProfile) {
                 enrichedSale.sellerId = saleData.overrideSellerId || this.user.uid;
                 enrichedSale.sellerName = saleData.overrideSellerName || this.currentUserProfile.name || 'Sistema';
-                enrichedSale.storeId = saleData.overrideStoreId || this.currentUserProfile.storeId || 'loja_1';
+                let resolvedStoreId = saleData.overrideStoreId || this.currentUserProfile.storeId || 'loja_1';
+                if (resolvedStoreId === 'matriz') resolvedStoreId = 'loja_1';
+                if (resolvedStoreId === 'filial_1') resolvedStoreId = 'loja_2';
+                if (resolvedStoreId !== 'loja_1' && resolvedStoreId !== 'loja_2') resolvedStoreId = 'loja_1';
+                enrichedSale.storeId = resolvedStoreId;
             }
             
             const docRef = await db.collection("sales").add(enrichedSale);
@@ -371,7 +375,14 @@ export const apiModule = {
             if (this.user && this.currentUserProfile) {
                 if (saleData.overrideSellerId) enrichedSale.sellerId = saleData.overrideSellerId;
                 if (saleData.overrideSellerName) enrichedSale.sellerName = saleData.overrideSellerName;
-                if (saleData.overrideStoreId) enrichedSale.storeId = saleData.overrideStoreId;
+                if (saleData.overrideStoreId) {
+                    let resolvedStoreId = saleData.overrideStoreId;
+                    if (resolvedStoreId === 'matriz') resolvedStoreId = 'loja_1';
+                    if (resolvedStoreId === 'filial_1') resolvedStoreId = 'loja_2';
+                    if (resolvedStoreId === 'loja_1' || resolvedStoreId === 'loja_2') {
+                        enrichedSale.storeId = resolvedStoreId;
+                    }
+                }
             }
             await db.collection("sales").doc(id).update(enrichedSale);
             if (typeof this.showToast === 'function') this.showToast('Venda atualizada com sucesso!');

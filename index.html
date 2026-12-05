@@ -100,6 +100,10 @@
                     <i class="fas fa-chart-line"></i>
                     <span>Relatórios</span>
                 </a>
+                <a href="#" class="nav-item" data-page="timesheet">
+                    <i class="fas fa-user-clock"></i>
+                    <span>Controle de Ponto</span>
+                </a>
                 <a href="#" class="nav-item" data-page="settings">
                     <i class="fas fa-cog"></i>
                     <span>Configurações</span>
@@ -1895,6 +1899,302 @@
                     </div>
                 </section>
 
+                <!-- Controle de Ponto Page -->
+                <section class="page" id="page-timesheet">
+                    <div class="page-header" style="flex-direction: column; align-items: flex-start; gap: 14px;">
+                        <div style="width: 100%; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+                            <div>
+                                <h2><i class="fas fa-user-clock" style="color: var(--primary); margin-right: 8px;"></i> Controle de Ponto</h2>
+                                <p>Registre sua jornada diária e acompanhe automaticamente horas trabalhadas, extras e valores.</p>
+                            </div>
+                            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                                <button type="button" id="ts-tab-btn-my" class="btn-secondary active" onclick="app.switchTimesheetTab('my')"
+                                    style="padding: 9px 16px; border-radius: 8px; border: 1px solid var(--primary); background: var(--primary); color: white; font-size: 13px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                                    <i class="fas fa-fingerprint"></i> Meu Ponto
+                                </button>
+                                <button type="button" id="ts-tab-btn-team" class="btn-secondary" onclick="app.switchTimesheetTab('team')"
+                                    style="display: none; padding: 9px 16px; border-radius: 8px; border: 1px solid var(--border); background: white; color: var(--text-main); font-size: 13px; font-weight: 600; cursor: pointer; align-items: center; gap: 6px;">
+                                    <i class="fas fa-users"></i> Folha da Equipe
+                                </button>
+                                <button type="button" id="ts-tab-btn-config" class="btn-secondary" onclick="app.switchTimesheetTab('config')"
+                                    style="display: none; padding: 9px 16px; border-radius: 8px; border: 1px solid var(--border); background: white; color: var(--text-main); font-size: 13px; font-weight: 600; cursor: pointer; align-items: center; gap: 6px;">
+                                    <i class="fas fa-sliders-h"></i> Regras &amp; Permissões
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- SUB-ABA 1: MEU PONTO -->
+                    <div id="ts-pane-my">
+                        <div class="form-card" style="margin-bottom: 20px; text-align: center;">
+                            <div id="ts-live-date" style="font-size: 14px; color: var(--text-muted); text-transform: capitalize; margin-bottom: 4px;">--</div>
+                            <div id="ts-live-clock" style="font-size: 42px; font-weight: 800; color: var(--text-main); letter-spacing: 2px; margin-bottom: 14px;">--:--:--</div>
+
+                            <div id="ts-today-status" style="display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; border-radius: 999px; font-size: 13px; background: #F8FAFC; color: #475569; margin-bottom: 20px;">
+                                <i class="fas fa-clock"></i> Carregando status do dia...
+                            </div>
+
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; max-width: 480px; margin: 0 auto 14px auto;">
+                                <button type="button" id="ts-btn-in" onclick="app.registerPunch('in')"
+                                    style="padding: 18px 16px; border-radius: 10px; border: 2px solid #E2E8F0; background: #F0FDF4; color: #166534; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 6px; font-weight: 700;">
+                                    <i class="fas fa-sign-in-alt" style="font-size: 22px; color: #10B981;"></i>
+                                    <span>Registrar Entrada</span>
+                                    <small id="ts-today-in" style="font-size: 13px; font-weight: 600; color: #065F46;">Pronto para registrar</small>
+                                </button>
+
+                                <button type="button" id="ts-btn-out" onclick="app.registerPunch('out')"
+                                    style="padding: 18px 16px; border-radius: 10px; border: 2px solid #E2E8F0; background: #FEF2F2; color: #991B1B; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 6px; font-weight: 700;">
+                                    <i class="fas fa-sign-out-alt" style="font-size: 22px; color: #EF4444;"></i>
+                                    <span>Registrar Saída</span>
+                                    <small id="ts-today-out" style="font-size: 13px; font-weight: 600; color: #991B1B;">Aguardando entrada</small>
+                                </button>
+                            </div>
+                            <div id="ts-today-punches-list" style="display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-bottom: 12px;"></div>
+                            <small style="color: var(--text-muted); font-size: 11px;">
+                                <i class="fas fa-shield-alt"></i> O horário é gravado pelo relógio oficial do servidor. Ao sair para o almoço, clique em <strong>Registrar Saída</strong> e, ao retornar, clique novamente em <strong>Registrar Entrada</strong>.
+                            </small>
+                        </div>
+
+                        <div class="stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin-bottom: 20px;">
+                            <div class="stat-card">
+                                <div class="stat-icon" style="background: #EFF6FF; color: #3B82F6;"><i class="fas fa-clock"></i></div>
+                                <div class="stat-info">
+                                    <h3>Total Trabalhado (Mês)</h3>
+                                    <div class="stat-value" id="ts-my-total-worked">00h 00m</div>
+                                </div>
+                            </div>
+                            <div class="stat-card">
+                                <div class="stat-icon" style="background: #ECFDF5; color: #10B981;"><i class="fas fa-plus-circle"></i></div>
+                                <div class="stat-info">
+                                    <h3>Horas Extras (Mês)</h3>
+                                    <div class="stat-value" id="ts-my-total-overtime" style="color: #10B981;">00h 00m</div>
+                                </div>
+                            </div>
+                            <div class="stat-card">
+                                <div class="stat-icon" style="background: #F5F3FF; color: #8B5CF6;"><i class="fas fa-balance-scale"></i></div>
+                                <div class="stat-info">
+                                    <h3>Saldo do Mês</h3>
+                                    <div class="stat-value" id="ts-my-total-balance">00h 00m</div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="table-card" style="max-width: 100%; overflow-x: auto;">
+                            <div style="display: flex; justify-content: space-between; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--border); flex-wrap: wrap; gap: 12px;">
+                                <h3 style="margin: 0; font-size: 16px;">Meu Espelho de Ponto</h3>
+                                <div style="display: flex; align-items: center; gap: 8px;">
+                                    <label style="font-size: 13px; color: var(--text-muted);">Mês:</label>
+                                    <input type="month" id="ts-my-month" onchange="app.loadMyTimesheet()"
+                                        style="padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: white;">
+                                </div>
+                            </div>
+                            <table class="data-table">
+                                <thead>
+                                    <tr>
+                                        <th>Data</th>
+                                        <th>Marcações (Entrada / Saída)</th>
+                                        <th>Trabalhado</th>
+                                        <th>Hora Extra</th>
+                                        <th>Status</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="ts-my-tbody">
+                                    <tr><td colspan="5" style="text-align: center; color: var(--text-muted); padding: 24px;">Carregando...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- SUB-ABA 2: FOLHA DA EQUIPE (ADMIN / GERENTE AUTORIZADO) -->
+                    <div id="ts-pane-team" style="display: none;">
+                        <div class="form-card" style="margin-bottom: 20px; padding: 16px 20px;">
+                            <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center;">
+                                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                    <i class="fas fa-calendar-alt" style="color: var(--text-muted);"></i>
+                                    <input type="date" id="ts-team-start" onchange="app.loadTeamTimesheet()"
+                                        style="padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: white;">
+                                    <span style="color: var(--text-muted); font-size: 13px;">até</span>
+                                    <input type="date" id="ts-team-end" onchange="app.loadTeamTimesheet()"
+                                        style="padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: white;">
+                                </div>
+                                <div id="ts-team-store-wrap" style="display: flex; align-items: center; gap: 8px;">
+                                    <i class="fas fa-store" style="color: var(--text-muted);"></i>
+                                    <select id="ts-team-store" onchange="app.loadTeamTimesheet()"
+                                        style="padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: white; cursor: pointer;">
+                                        <option value="all">Todas as Lojas</option>
+                                        <option value="loja_1">Loja 1</option>
+                                        <option value="loja_2">Loja 2</option>
+                                    </select>
+                                </div>
+                                <div style="display: flex; align-items: center; gap: 8px;">
+                                    <i class="fas fa-user" style="color: var(--text-muted);"></i>
+                                    <select id="ts-team-user" onchange="app.loadTeamTimesheet()"
+                                        style="padding: 8px 12px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; background: white; cursor: pointer; min-width: 180px;">
+                                        <option value="all">Todos os Colaboradores</option>
+                                    </select>
+                                </div>
+                                <div style="margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap;">
+                                    <button type="button" id="ts-btn-manual-add" class="btn-primary" onclick="app.openEditTimesheetModal()"
+                                        style="padding: 8px 14px; font-size: 13px; display: none; align-items: center; gap: 6px;">
+                                        <i class="fas fa-plus"></i> Lançamento Manual
+                                    </button>
+                                    <button type="button" class="btn-secondary" onclick="app.exportTimesheetCSV()"
+                                        style="padding: 8px 14px; font-size: 13px; border: 1px solid var(--border); background: white; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                                        <i class="fas fa-file-excel" style="color: #10B981;"></i> Exportar CSV
+                                    </button>
+                                    <button type="button" class="btn-secondary" onclick="app.printTimesheetReport()"
+                                        style="padding: 8px 14px; font-size: 13px; border: 1px solid var(--border); background: white; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                                        <i class="fas fa-print" style="color: #3B82F6;"></i> Imprimir
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); margin-bottom: 20px;">
+                            <div class="stat-card">
+                                <div class="stat-icon" style="background: #EFF6FF; color: #3B82F6;"><i class="fas fa-business-time"></i></div>
+                                <div class="stat-info">
+                                    <h3>Total Trabalhado</h3>
+                                    <div class="stat-value" id="ts-kpi-worked">00h 00m</div>
+                                </div>
+                            </div>
+                            <div class="stat-card">
+                                <div class="stat-icon" style="background: #ECFDF5; color: #10B981;"><i class="fas fa-stopwatch"></i></div>
+                                <div class="stat-info">
+                                    <h3>Total Horas Extras</h3>
+                                    <div class="stat-value" id="ts-kpi-overtime" style="color: #10B981;">00h 00m</div>
+                                </div>
+                            </div>
+                            <div class="stat-card">
+                                <div class="stat-icon" style="background: #FEF2F2; color: #EF4444;"><i class="fas fa-hourglass-half"></i></div>
+                                <div class="stat-info">
+                                    <h3>Atrasos / Débitos</h3>
+                                    <div class="stat-value" id="ts-kpi-deficit" style="color: #EF4444;">00h 00m</div>
+                                </div>
+                            </div>
+                            <div class="stat-card" id="ts-kpi-value-card">
+                                <div class="stat-icon" style="background: #FDF2F8; color: var(--primary);"><i class="fas fa-money-bill-wave"></i></div>
+                                <div class="stat-info">
+                                    <h3>Valor H. Extras (R$)</h3>
+                                    <div class="stat-value" id="ts-kpi-overtime-value" style="color: var(--primary);">R$ 0,00</div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="table-card" style="margin-bottom: 20px; max-width: 100%; overflow-x: auto;">
+                            <div style="padding: 16px 20px; border-bottom: 1px solid var(--border);">
+                                <h3 style="margin: 0; font-size: 16px;">Resumo Consolidado por Colaborador</h3>
+                            </div>
+                            <table class="data-table">
+                                <thead>
+                                    <tr>
+                                        <th>Colaborador</th>
+                                        <th>Loja</th>
+                                        <th style="text-align: center;">Dias</th>
+                                        <th>Trabalhado</th>
+                                        <th>Horas Extras</th>
+                                        <th>Atrasos</th>
+                                        <th>Saldo Final</th>
+                                        <th class="ts-value-col">Valor H. Extra (R$)</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="ts-team-summary-body">
+                                    <tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 24px;">Carregando...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <div class="table-card" style="max-width: 100%; overflow-x: auto;">
+                            <div style="padding: 16px 20px; border-bottom: 1px solid var(--border);">
+                                <h3 style="margin: 0; font-size: 16px;">Espelho Detalhado Dia a Dia</h3>
+                            </div>
+                            <table class="data-table">
+                                <thead>
+                                    <tr>
+                                        <th>Data</th>
+                                        <th>Colaborador</th>
+                                        <th>Marcações (Entrada / Saída)</th>
+                                        <th>Trabalhado</th>
+                                        <th>Hora Extra</th>
+                                        <th class="ts-value-col">Valor (R$)</th>
+                                        <th>Status / Ações</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="ts-team-detail-body">
+                                    <tr><td colspan="7" style="text-align: center; color: var(--text-muted); padding: 24px;">Carregando...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- SUB-ABA 3: CONFIGURAÇÕES E PERMISSÕES (SOMENTE ADMIN) -->
+                    <div id="ts-pane-config" style="display: none;">
+                        <div class="form-card" style="margin-bottom: 20px;">
+                            <h3 style="margin: 0 0 16px 0; font-size: 16px;"><i class="fas fa-cog" style="color: var(--primary); margin-right: 6px;"></i> Regras Gerais de Jornada e Permissões</h3>
+                            <form onsubmit="app.saveTimesheetGlobalConfig(event)" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px;">
+                                <div class="form-group">
+                                    <label>Jornada Seg–Sex (horas)</label>
+                                    <input type="number" id="ts-cfg-weekday" step="0.5" min="1" max="24" value="8" required>
+                                </div>
+                                <div class="form-group">
+                                    <label>Jornada Sábado (horas)</label>
+                                    <input type="number" id="ts-cfg-saturday" step="0.5" min="0" max="24" value="4" required>
+                                </div>
+                                <div class="form-group">
+                                    <label>Tolerância Diária (min)</label>
+                                    <input type="number" id="ts-cfg-tolerance" step="1" min="0" max="60" value="10" required>
+                                </div>
+                                <div class="form-group">
+                                    <label>Adicional H. Extra (%)</label>
+                                    <input type="number" id="ts-cfg-ot-percent" step="1" min="0" max="200" value="50" required>
+                                </div>
+                                <div class="form-group">
+                                    <label>Domingos / Feriados (%)</label>
+                                    <input type="number" id="ts-cfg-sun-percent" step="1" min="0" max="200" value="100" required>
+                                </div>
+                                <div class="form-group" style="grid-column: 1 / -1; display: flex; flex-direction: column; gap: 10px; background: #F8FAFC; padding: 14px; border-radius: 8px; border: 1px solid var(--border);">
+                                    <label style="display: flex; align-items: center; gap: 10px; cursor: pointer; margin: 0; font-weight: 600;">
+                                        <input type="checkbox" id="ts-cfg-managers-view" checked style="width: 18px; height: 18px; cursor: pointer;">
+                                        Permitir que Gerentes visualizem a Folha de Ponto da sua loja
+                                    </label>
+                                    <label style="display: flex; align-items: center; gap: 10px; cursor: pointer; margin: 0; font-weight: 500; color: var(--text-muted);">
+                                        <input type="checkbox" id="ts-cfg-managers-values" checked style="width: 18px; height: 18px; cursor: pointer;">
+                                        Permitir que Gerentes visualizem os valores em R$ de Horas Extras
+                                    </label>
+                                </div>
+                                <div style="grid-column: 1 / -1; display: flex; justify-content: flex-end;">
+                                    <button type="submit" class="btn-primary" style="padding: 10px 22px;">
+                                        <i class="fas fa-save"></i> Salvar Regras Gerais
+                                    </button>
+                                </div>
+                            </form>
+                        </div>
+
+                        <div class="table-card" style="max-width: 100%; overflow-x: auto;">
+                            <div style="padding: 16px 20px; border-bottom: 1px solid var(--border);">
+                                <h3 style="margin: 0; font-size: 16px;">Salários, Jornadas Individuais e Permissão por Gerente</h3>
+                                <p style="margin: 4px 0 0 0; font-size: 12px; color: var(--text-muted);">O cálculo da hora normal usa <strong>Salário / 220h</strong> (padrão 44h semanais). Deixe os campos de jornada/adicional em branco para usar a regra geral.</p>
+                            </div>
+                            <table class="data-table">
+                                <thead>
+                                    <tr>
+                                        <th>Colaborador</th>
+                                        <th>Salário Base (R$)</th>
+                                        <th>H. Extra (%)</th>
+                                        <th>Seg–Sex (h)</th>
+                                        <th>Sábado (h)</th>
+                                        <th style="text-align: center;">Permissão Gerente</th>
+                                        <th style="text-align: center;">Ação</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="ts-cfg-users-body">
+                                    <tr><td colspan="7" style="text-align: center; color: var(--text-muted); padding: 24px;">Carregando equipe...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </section>
+
                 <!-- Auditoria Page -->
                 <section class="page admin-only" id="page-audit" style="display: none;">
                     <div class="page-header" style="flex-direction: column; align-items: flex-start; gap: 16px;">
@@ -2551,7 +2851,7 @@
     </div>
 
     <!-- Confirm Dialog Overlay -->
-    <div class="login-overlay" id="confirm-overlay" style="align-items: center; justify-content: center;">
+    <div class="login-overlay" id="confirm-overlay" style="align-items: center; justify-content: center; z-index: 99999;">
         <div class="modal"
             style="max-width: 400px; text-align: center; padding: 32px 24px; background: white; border-radius: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.1); width: 100%;">
             <div id="confirm-icon-bg"
@@ -2648,6 +2948,72 @@
 
     <!-- Global Quick Camera Input -->
     <input type="file" id="global-camera-input" accept="image/*" capture="environment" style="display: none;" onchange="app.handleQuickPhotoUpload(event)">
+
+    <!-- Timesheet Manual Edit Modal (Admin) -->
+    <div id="timesheet-edit-overlay" class="login-overlay">
+        <div class="login-card" style="max-width: 520px; max-height: 90vh; overflow-y: auto; display: flex; flex-direction: column;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
+                <h2 style="margin: 0; text-align: left; font-size: 20px;"><i class="fas fa-user-clock" style="color: var(--primary); margin-right: 8px;"></i> Ajustar Registro de Ponto</h2>
+                <button class="btn-icon" onclick="app.closeEditTimesheetModal()" style="font-size: 28px; line-height: 1;">&times;</button>
+            </div>
+            <form onsubmit="app.saveManualTimesheet(event)" style="display: flex; flex-direction: column; gap: 14px;">
+                <input type="hidden" id="ts-edit-id" value="">
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+                    <div class="form-group">
+                        <label>Colaborador</label>
+                        <select id="ts-edit-user" required style="width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: white;"></select>
+                    </div>
+                    <div class="form-group">
+                        <label>Data</label>
+                        <input type="date" id="ts-edit-date" required>
+                    </div>
+                </div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+                    <div class="form-group">
+                        <label>1ª Entrada</label>
+                        <input type="time" id="ts-edit-in1">
+                    </div>
+                    <div class="form-group">
+                        <label>1ª Saída</label>
+                        <input type="time" id="ts-edit-out1">
+                    </div>
+                    <div class="form-group">
+                        <label>2ª Entrada <small style="color:var(--text-muted);">(Opcional)</small></label>
+                        <input type="time" id="ts-edit-in2">
+                    </div>
+                    <div class="form-group">
+                        <label>2ª Saída <small style="color:var(--text-muted);">(Opcional)</small></label>
+                        <input type="time" id="ts-edit-out2">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label>Situação do Dia</label>
+                    <select id="ts-edit-status" style="width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: white;">
+                        <option value="normal">Dia Normal de Trabalho</option>
+                        <option value="falta">Falta (Desconta Jornada)</option>
+                        <option value="folga">Folga</option>
+                        <option value="atestado">Atestado Médico (Abonado)</option>
+                        <option value="feriado">Feriado (Horas trabalhadas = 100%)</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label>Justificativa / Observação</label>
+                    <input type="text" id="ts-edit-reason" placeholder="Ex: Esqueceu de registrar retorno do almoço">
+                </div>
+                <div style="display: flex; gap: 10px; margin-top: 8px;">
+                    <button type="button" id="ts-edit-delete-btn" onclick="app.deleteManualTimesheet()"
+                        style="display: none; padding: 12px 14px; border-radius: 8px; border: 1px solid #FCA5A5; background: #FEF2F2; color: #DC2626; cursor: pointer; align-items: center; gap: 6px; font-weight: 600;">
+                        <i class="fas fa-trash"></i>
+                    </button>
+                    <button type="button" class="btn-primary" onclick="app.closeEditTimesheetModal()"
+                        style="background: #E2E8F0; color: var(--text-main); flex: 1; justify-content: center; box-shadow: none;">Cancelar</button>
+                    <button type="submit" class="btn-primary" style="flex: 2; justify-content: center;">
+                        <i class="fas fa-save"></i> Salvar Ajuste
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
 
     <!-- Team Add Modal -->
     <div id="team-overlay" class="login-overlay">

@@ -11,6 +11,7 @@ import { utilsModule } from './ui/utils.js';
 import { funnelModule } from './ui/funnel.js';
 import { financeModule } from './ui/finance.js';
 import { reconciliationModule } from './ui/reconciliation.js';
+import { timesheetModule } from './ui/timesheet.js';
 
 // App State
 const app = {
@@ -55,6 +56,7 @@ const app = {
         this.setupTeamListeners();
         this.setupTemplateFormatters();
         if (this.setupFinance) this.setupFinance();
+        if (this.setupTimesheet) this.setupTimesheet();
         
         // Setup date defaulting to today
         const tzoffsetInit = (new Date()).getTimezoneOffset() * 60000;
@@ -774,6 +776,10 @@ const app = {
         if (pageId === 'audit') {
             this.loadAuditLogs();
         }
+
+        if (pageId === 'timesheet' && typeof this.openTimesheetPage === 'function') {
+            this.openTimesheetPage();
+        }
     },
 
     clearSaleForm() {
@@ -944,7 +950,12 @@ const app = {
         document.getElementById('r-date').value = sale.date || '';
 
         const storeAssigned = document.getElementById('r-store-assigned');
-        if (storeAssigned && sale.overrideStoreId) storeAssigned.value = sale.overrideStoreId;
+        if (storeAssigned) {
+            let sId = sale.overrideStoreId || sale.storeId || 'loja_1';
+            if (sId === 'matriz') sId = 'loja_1';
+            if (sId === 'filial_1') sId = 'loja_2';
+            storeAssigned.value = (sId === 'loja_1' || sId === 'loja_2') ? sId : 'loja_1';
+        }
 
         const sellerAssigned = document.getElementById('r-seller-assigned');
         if (sellerAssigned && sale.sellerId) sellerAssigned.value = sale.sellerId;
@@ -1225,7 +1236,9 @@ const app = {
                         let sId = sellerStore;
                         if (sId === 'matriz') sId = 'loja_1';
                         if (sId === 'filial_1') sId = 'loja_2';
-                        rStoreAssigned.value = sId;
+                        if (sId === 'loja_1' || sId === 'loja_2') {
+                            rStoreAssigned.value = sId;
+                        }
                     }
                 }
             });
@@ -2582,7 +2595,8 @@ const app = {
     ...utilsModule,
     ...funnelModule,
     ...financeModule,
-    ...reconciliationModule
+    ...reconciliationModule,
+    ...timesheetModule
 };
 
 window.app = app; // Manda pro window pro HTML (onclick) conseguir achar

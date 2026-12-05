@@ -245,6 +245,7 @@ export const salesModule = {
                     <option value="credit_card">Cartão de Crédito</option>
                     <option value="debit_card">Cartão de Débito</option>
                     <option value="cash">Dinheiro</option>
+                    <option value="internet">Internet</option>
                     <option value="other">Outro</option>
                 </select>
             </div>

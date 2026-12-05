@@ -106,6 +106,10 @@ export const settingsModule = {
                 window.app.commissionConfig = { globalRate: 0 };
             }
             
+            if (typeof this.loadTimesheetConfig === 'function') {
+                this.loadTimesheetConfig();
+            }
+
         } catch(e) { console.error(e); }
     },
 

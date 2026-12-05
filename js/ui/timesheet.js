@@ -1,0 +1,1093 @@
+import { firebase, db } from '../config/firebase.js';
+
+export const timesheetModule = {
+    timesheetConfig: {
+        defaultWeekdayHours: 8,
+        defaultSaturdayHours: 4,
+        toleranceMinutes: 10,
+        defaultOvertimePercent: 50,
+        sundayOvertimePercent: 100,
+        managersCanView: true,
+        managersCanSeeValues: true
+    },
+    timesheetRecords: [],
+    timesheetTodayRecord: null,
+    timesheetClockInterval: null,
+    timesheetActiveTab: 'my',
+
+    setupTimesheet() {
+        const monthInputMy = document.getElementById('ts-my-month');
+        const startInputTeam = document.getElementById('ts-team-start');
+        const endInputTeam = document.getElementById('ts-team-end');
+        const now = new Date();
+        const currentMonth = this.getLocalMonthISO(now);
+        const firstDayISO = `${currentMonth}-01`;
+        const lastDayObj = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+        const lastDayISO = this.getLocalDateISO(lastDayObj);
+
+        if (monthInputMy && !monthInputMy.value) monthInputMy.value = currentMonth;
+        if (startInputTeam && !startInputTeam.value) startInputTeam.value = firstDayISO;
+        if (endInputTeam && !endInputTeam.value) endInputTeam.value = lastDayISO;
+
+        this.startTimesheetClock();
+    },
+
+    getLocalDateISO(dateObj = new Date()) {
+        const y = dateObj.getFullYear();
+        const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+        const d = String(dateObj.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+    },
+
+    getLocalMonthISO(dateObj = new Date()) {
+        const y = dateObj.getFullYear();
+        const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+        return `${y}-${m}`;
+    },
+
+    startTimesheetClock() {
+        if (this.timesheetClockInterval) clearInterval(this.timesheetClockInterval);
+        const tick = () => {
+            const now = new Date();
+            const clockEl = document.getElementById('ts-live-clock');
+            const dateEl = document.getElementById('ts-live-date');
+            if (clockEl) {
+                clockEl.textContent = now.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            }
+            if (dateEl) {
+                dateEl.textContent = now.toLocaleDateString('pt-BR', { weekday: 'long', day: '2-digit', month: 'long', year: 'numeric' });
+            }
+        };
+        tick();
+        this.timesheetClockInterval = setInterval(tick, 1000);
+    },
+
+    canCurrentUserViewTeamTimesheet() {
+        const profile = this.currentUserProfile;
+        if (!profile) return false;
+        if (profile.role === 'admin') return true;
+        if (profile.role === 'manager') {
+            if (this.timesheetConfig && this.timesheetConfig.managersCanView === false) return false;
+            if (profile.canViewTimesheet === false) return false;
+            return true;
+        }
+        return false;
+    },
+
+    canCurrentUserSeeTimesheetValues() {
+        const profile = this.currentUserProfile;
+        if (!profile) return false;
+        if (profile.role === 'admin') return true;
+        if (profile.role === 'manager') {
+            return this.canCurrentUserViewTeamTimesheet() && (this.timesheetConfig?.managersCanSeeValues !== false);
+        }
+        return false;
+    },
+
+    async loadTimesheetConfig() {
+        if (!db) return;
+        try {
+            const doc = await db.collection('settings').doc('timesheet_config').get();
+            if (doc.exists) {
+                this.timesheetConfig = { ...this.timesheetConfig, ...doc.data() };
+            }
+            this.applyTimesheetTabVisibility();
+            this.populateTimesheetConfigForm();
+        } catch (e) {
+            console.error('Erro ao carregar configurações de ponto:', e);
+        }
+    },
+
+    applyTimesheetTabVisibility() {
+        const role = this.currentUserProfile?.role || 'seller';
+        const tabTeamBtn = document.getElementById('ts-tab-btn-team');
+        const tabConfigBtn = document.getElementById('ts-tab-btn-config');
+        const storeFilterWrap = document.getElementById('ts-team-store-wrap');
+        const btnManualAdd = document.getElementById('ts-btn-manual-add');
+
+        const canTeam = this.canCurrentUserViewTeamTimesheet();
+        if (tabTeamBtn) tabTeamBtn.style.display = canTeam ? 'inline-flex' : 'none';
+        if (tabConfigBtn) tabConfigBtn.style.display = role === 'admin' ? 'inline-flex' : 'none';
+        if (storeFilterWrap) storeFilterWrap.style.display = role === 'admin' ? 'flex' : 'none';
+        if (btnManualAdd) btnManualAdd.style.display = role === 'admin' ? 'inline-flex' : 'none';
+
+        // Se o gerente perdeu permissão enquanto estava na aba da equipe, volta para Meu Ponto
+        if (this.timesheetActiveTab === 'team' && !canTeam) {
+            this.switchTimesheetTab('my');
+        }
+        if (this.timesheetActiveTab === 'config' && role !== 'admin') {
+            this.switchTimesheetTab('my');
+        }
+    },
+
+    switchTimesheetTab(tabName) {
+        this.timesheetActiveTab = tabName;
+        const tabs = ['my', 'team', 'config'];
+        tabs.forEach(t => {
+            const btn = document.getElementById(`ts-tab-btn-${t}`);
+            const pane = document.getElementById(`ts-pane-${t}`);
+            if (btn) {
+                btn.classList.toggle('active', t === tabName);
+                btn.style.background = t === tabName ? 'var(--primary)' : 'white';
+                btn.style.color = t === tabName ? 'white' : 'var(--text-main)';
+                btn.style.borderColor = t === tabName ? 'var(--primary)' : 'var(--border)';
+            }
+            if (pane) pane.style.display = t === tabName ? 'block' : 'none';
+        });
+
+        if (tabName === 'my') {
+            this.loadMyTimesheet();
+        } else if (tabName === 'team') {
+            this.loadTeamTimesheet();
+        } else if (tabName === 'config') {
+            this.populateTimesheetConfigForm();
+            this.renderTimesheetUsersConfigTable();
+        }
+    },
+
+    async openTimesheetPage() {
+        await this.loadTimesheetConfig();
+        if (!this.teamUsersList || this.teamUsersList.length === 0) {
+            await this.ensureTimesheetUsersLoaded();
+        }
+        this.applyTimesheetTabVisibility();
+        this.switchTimesheetTab(this.timesheetActiveTab || 'my');
+    },
+
+    async ensureTimesheetUsersLoaded() {
+        if (!db) return [];
+        try {
+            const snap = await db.collection('users').get();
+            const list = [];
+            snap.forEach(doc => list.push({ id: doc.id, ...doc.data() }));
+            this.teamUsersList = list;
+            return list;
+        } catch (e) {
+            console.error('Erro ao carregar colaboradores para ponto:', e);
+            return this.teamUsersList || [];
+        }
+    },
+
+    // --- MARCAÇÃO DE PONTO (COLABORADOR) ---
+
+    async loadMyTimesheet() {
+        if (!db || !this.user) return;
+        const monthInput = document.getElementById('ts-my-month');
+        const selectedMonth = (monthInput && monthInput.value) ? monthInput.value : this.getLocalMonthISO();
+        if (monthInput && !monthInput.value) monthInput.value = selectedMonth;
+
+        const todayISO = this.getLocalDateISO();
+        const todayDocId = `${this.user.uid}_${todayISO}`;
+
+        try {
+            const todayDoc = await db.collection('time_records').doc(todayDocId).get();
+            this.timesheetTodayRecord = todayDoc.exists ? { id: todayDoc.id, ...todayDoc.data() } : null;
+            this.renderTodayPunchCard();
+
+            const snap = await db.collection('time_records')
+                .where('userId', '==', this.user.uid)
+                .where('month', '==', selectedMonth)
+                .get();
+
+            const myRecords = [];
+            snap.forEach(doc => myRecords.push({ id: doc.id, ...doc.data() }));
+            myRecords.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+            this.renderMyTimesheetTable(myRecords);
+        } catch (e) {
+            console.error('Erro ao carregar meu ponto:', e);
+            if (typeof this.showToast === 'function') this.showToast('Erro ao carregar registros de ponto.', 'error');
+        }
+    },
+
+    getRecordPunches(rec) {
+        if (!rec) return [];
+        if (Array.isArray(rec.punches) && rec.punches.length > 0) {
+            return rec.punches.filter(p => p && p.time);
+        }
+        const list = [];
+        if (rec.clockIn) list.push({ type: 'in', time: rec.clockIn });
+        if (rec.lunchOut) list.push({ type: 'out', time: rec.lunchOut });
+        if (rec.lunchIn) list.push({ type: 'in', time: rec.lunchIn });
+        if (rec.clockOut) list.push({ type: 'out', time: rec.clockOut });
+        return list;
+    },
+
+    formatPunchesHtml(rec) {
+        const punches = this.getRecordPunches(rec);
+        if (punches.length === 0) return '<span style="color:var(--text-muted);">-</span>';
+        const pairs = [];
+        for (let i = 0; i < punches.length; i += 2) {
+            const pIn = punches[i];
+            const pOut = punches[i + 1];
+            const label = pOut ? `${pIn.time} &rarr; ${pOut.time}` : `${pIn.time} &rarr; <span style="color:#D97706;">em aberto</span>`;
+            pairs.push(`<span style="display:inline-flex; align-items:center; gap:4px; background:#F8FAFC; border:1px solid var(--border); padding:3px 8px; border-radius:6px; font-size:12px; font-weight:600; white-space:nowrap;">${label}</span>`);
+        }
+        return `<div style="display:flex; flex-wrap:wrap; gap:6px;">${pairs.join('')}</div>`;
+    },
+
+    formatPunchesText(rec) {
+        const punches = this.getRecordPunches(rec);
+        if (punches.length === 0) return '-';
+        const pairs = [];
+        for (let i = 0; i < punches.length; i += 2) {
+            const pIn = punches[i];
+            const pOut = punches[i + 1];
+            pairs.push(pOut ? `${pIn.time} - ${pOut.time}` : `${pIn.time} - ...`);
+        }
+        return pairs.join(' | ');
+    },
+
+    renderTodayPunchCard() {
+        const rec = this.timesheetTodayRecord || {};
+        const punches = this.getRecordPunches(rec);
+        const lastPunch = punches.length > 0 ? punches[punches.length - 1] : null;
+        const isWorkingNow = lastPunch && lastPunch.type === 'in';
+
+        const btnIn = document.getElementById('ts-btn-in');
+        const btnOut = document.getElementById('ts-btn-out');
+        const txtIn = document.getElementById('ts-today-in');
+        const txtOut = document.getElementById('ts-today-out');
+        const statusBanner = document.getElementById('ts-today-status');
+        const listEl = document.getElementById('ts-today-punches-list');
+
+        const setBtnState = (btn, enabled) => {
+            if (!btn) return;
+            btn.disabled = !enabled;
+            btn.style.opacity = enabled ? '1' : '0.45';
+            btn.style.cursor = enabled ? 'pointer' : 'not-allowed';
+            btn.style.borderColor = enabled ? 'var(--primary)' : '#E2E8F0';
+        };
+
+        // Alternância automática: Entrada -> Saída -> Entrada (volta almoço) -> Saída (fim expediente)
+        setBtnState(btnIn, !isWorkingNow);
+        setBtnState(btnOut, !!isWorkingNow);
+
+        if (txtIn) {
+            if (!isWorkingNow) {
+                txtIn.textContent = punches.length === 0 ? 'Registrar 1ª entrada' : 'Registrar nova entrada';
+            } else {
+                txtIn.textContent = `Última: ${lastPunch.time}`;
+            }
+        }
+        if (txtOut) {
+            if (isWorkingNow) {
+                txtOut.textContent = 'Clique para sair / almoço';
+            } else {
+                const lastOut = [...punches].reverse().find(p => p.type === 'out');
+                txtOut.textContent = lastOut ? `Última: ${lastOut.time}` : 'Aguardando entrada';
+            }
+        }
+
+        if (listEl) {
+            if (punches.length === 0) {
+                listEl.innerHTML = '';
+            } else {
+                listEl.innerHTML = punches.map((p, idx) => {
+                    const isIn = p.type === 'in';
+                    const bg = isIn ? '#ECFDF5' : '#FEF2F2';
+                    const color = isIn ? '#065F46' : '#991B1B';
+                    const icon = isIn ? 'fa-sign-in-alt' : 'fa-sign-out-alt';
+                    const lbl = isIn ? 'Entrada' : 'Saída';
+                    return `<span style="display:inline-flex; align-items:center; gap:6px; background:${bg}; color:${color}; padding:5px 10px; border-radius:999px; font-size:12px; font-weight:700;"><i class="fas ${icon}"></i> ${lbl} ${p.time}</span>`;
+                }).join('<span style="color:#CBD5E1; align-self:center;">&rarr;</span>');
+            }
+        }
+
+        if (statusBanner) {
+            if (isWorkingNow) {
+                statusBanner.innerHTML = `<i class="fas fa-briefcase" style="color:#2563EB;"></i> Em expediente desde <strong>${lastPunch.time}</strong> (${punches.length} marcação(ões) hoje).`;
+                statusBanner.style.background = '#EFF6FF';
+                statusBanner.style.color = '#1E40AF';
+            } else if (punches.length > 0) {
+                const calc = this.calculateDayMetrics(rec, this.currentUserProfile);
+                statusBanner.innerHTML = `<i class="fas fa-check-circle" style="color:#10B981;"></i> Saída registrada às <strong>${lastPunch.time}</strong> &bull; Total acumulado hoje: <strong>${this.formatMinutes(calc.workedMinutes)}</strong>`;
+                statusBanner.style.background = '#ECFDF5';
+                statusBanner.style.color = '#065F46';
+            } else {
+                statusBanner.innerHTML = `<i class="fas fa-clock" style="color:#64748B;"></i> Você ainda não registrou sua entrada hoje.`;
+                statusBanner.style.background = '#F8FAFC';
+                statusBanner.style.color = '#475569';
+            }
+        }
+    },
+
+    async registerPunch(type) {
+        if (!db || !this.user) return;
+        if (type !== 'in' && type !== 'out') return;
+        const label = type === 'in' ? 'Entrada' : 'Saída';
+
+        const todayISO = this.getLocalDateISO();
+        const monthISO = todayISO.substring(0, 7);
+        const docId = `${this.user.uid}_${todayISO}`;
+        const docRef = db.collection('time_records').doc(docId);
+
+        const btn = document.getElementById(type === 'in' ? 'ts-btn-in' : 'ts-btn-out');
+        const originalHtml = btn ? btn.innerHTML : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Registrando...';
+        }
+
+        try {
+            let storeId = this.currentUserProfile?.storeId || 'loja_1';
+            if (storeId === 'matriz') storeId = 'loja_1';
+            if (storeId === 'filial_1') storeId = 'loja_2';
+
+            // 1. Grava serverTimestamp oficial do Firebase para obter o horário oficial do servidor
+            await docRef.set({
+                userId: this.user.uid,
+                userName: this.currentUserProfile?.name || this.user.email || 'Colaborador',
+                storeId: storeId,
+                date: todayISO,
+                month: monthISO,
+                lastPunchServerTs: firebase.firestore.FieldValue.serverTimestamp(),
+                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            }, { merge: true });
+
+            // 2. Lê de volta para capturar o horário oficial e anexar ao array de batidas
+            const savedSnap = await docRef.get();
+            const savedData = savedSnap.data() || {};
+            const serverTs = savedData.lastPunchServerTs;
+            const officialDate = (serverTs && typeof serverTs.toDate === 'function') ? serverTs.toDate() : new Date();
+            const officialTimeStr = `${String(officialDate.getHours()).padStart(2, '0')}:${String(officialDate.getMinutes()).padStart(2, '0')}`;
+
+            const punches = this.getRecordPunches(savedData);
+            punches.push({ type, time: officialTimeStr });
+
+            const mirrorFields = {
+                punches,
+                clockIn: punches[0]?.time || '',
+                lunchOut: punches.length >= 4 ? punches[1]?.time : '',
+                lunchIn: punches.length >= 4 ? punches[2]?.time : '',
+                clockOut: punches.length >= 2 && punches[punches.length - 1].type === 'out' ? punches[punches.length - 1].time : ''
+            };
+
+            await docRef.set(mirrorFields, { merge: true });
+
+            if (typeof this.showToast === 'function') {
+                this.showToast(`${label} registrada às ${officialTimeStr}!`, 'success');
+            }
+            await this.loadMyTimesheet();
+        } catch (e) {
+            console.error('Erro ao registrar ponto:', e);
+            if (typeof this.showToast === 'function') {
+                this.showToast('Erro ao registrar ponto: ' + e.message, 'error');
+            }
+        } finally {
+            if (btn) btn.innerHTML = originalHtml;
+            this.renderTodayPunchCard();
+        }
+    },
+
+    // --- MOTOR DE CÁLCULO DE HORAS E HORAS EXTRAS (R$) ---
+
+    parseTimeToMinutes(hhmm) {
+        if (!hhmm || typeof hhmm !== 'string' || !hhmm.includes(':')) return null;
+        const [h, m] = hhmm.split(':').map(n => parseInt(n, 10));
+        if (isNaN(h) || isNaN(m)) return null;
+        return h * 60 + m;
+    },
+
+    formatMinutes(totalMinutes, showSign = false) {
+        if (totalMinutes === null || totalMinutes === undefined || isNaN(totalMinutes)) return '00h 00m';
+        const sign = totalMinutes < 0 ? '-' : (showSign && totalMinutes > 0 ? '+' : '');
+        const abs = Math.round(Math.abs(totalMinutes));
+        const h = Math.floor(abs / 60);
+        const m = abs % 60;
+        return `${sign}${String(h).padStart(2, '0')}h ${String(m).padStart(2, '0')}m`;
+    },
+
+    getUserTimesheetRates(userObj) {
+        const cfg = this.timesheetConfig || {};
+        const weekdayHours = (userObj && userObj.weekdayHours !== undefined && userObj.weekdayHours !== null && userObj.weekdayHours !== '')
+            ? parseFloat(userObj.weekdayHours) : (parseFloat(cfg.defaultWeekdayHours) || 8);
+        const saturdayHours = (userObj && userObj.saturdayHours !== undefined && userObj.saturdayHours !== null && userObj.saturdayHours !== '')
+            ? parseFloat(userObj.saturdayHours) : (parseFloat(cfg.defaultSaturdayHours) || 4);
+        const salary = (userObj && userObj.salary) ? parseFloat(userObj.salary) : 0;
+        const customHourly = (userObj && userObj.hourlyRate) ? parseFloat(userObj.hourlyRate) : 0;
+        // Padrão 44h semanais = 220 horas mensais
+        const baseHourlyRate = customHourly > 0 ? customHourly : (salary > 0 ? salary / 220 : 0);
+        const overtimePercent = (userObj && userObj.overtimePercent !== undefined && userObj.overtimePercent !== null && userObj.overtimePercent !== '')
+            ? parseFloat(userObj.overtimePercent) : (parseFloat(cfg.defaultOvertimePercent) ?? 50);
+        const sundayPercent = parseFloat(cfg.sundayOvertimePercent) ?? 100;
+        const toleranceMinutes = parseInt(cfg.toleranceMinutes ?? 10, 10) || 0;
+
+        return { weekdayHours, saturdayHours, salary, baseHourlyRate, overtimePercent, sundayPercent, toleranceMinutes };
+    },
+
+    calculateDayMetrics(record, userObj) {
+        const rates = this.getUserTimesheetRates(userObj);
+        const statusNote = record.statusNote || 'normal';
+
+        let dayOfWeek = 1;
+        if (record.date) {
+            const [y, m, d] = record.date.split('-').map(Number);
+            dayOfWeek = new Date(y, m - 1, d).getDay(); // 0=Dom, 6=Sab
+        }
+
+        let expectedMinutes = rates.weekdayHours * 60;
+        let isHolidayOrSunday = false;
+        if (dayOfWeek === 6) {
+            expectedMinutes = rates.saturdayHours * 60;
+        } else if (dayOfWeek === 0 || statusNote === 'feriado') {
+            expectedMinutes = 0;
+            isHolidayOrSunday = true;
+        }
+        if (statusNote === 'folga' || statusNote === 'atestado') {
+            expectedMinutes = 0;
+        }
+
+        const punches = this.getRecordPunches(record);
+        let workedMinutes = 0;
+        let incomplete = false;
+
+        if (punches.length > 0) {
+            for (let i = 0; i < punches.length; i += 2) {
+                const pIn = punches[i];
+                const pOut = punches[i + 1];
+                const mIn = pIn ? this.parseTimeToMinutes(pIn.time) : null;
+                const mOut = pOut ? this.parseTimeToMinutes(pOut.time) : null;
+                if (mIn !== null && mOut !== null) {
+                    workedMinutes += Math.max(0, mOut - mIn);
+                } else {
+                    incomplete = true;
+                }
+            }
+        }
+
+        let overtimeMinutes = 0;
+        let deficitMinutes = 0;
+
+        if (statusNote === 'falta') {
+            deficitMinutes = expectedMinutes;
+        } else if (!incomplete && workedMinutes > 0) {
+            const diff = workedMinutes - expectedMinutes;
+            if (isHolidayOrSunday) {
+                overtimeMinutes = workedMinutes;
+            } else if (Math.abs(diff) > rates.toleranceMinutes) {
+                if (diff > 0) overtimeMinutes = diff;
+                else deficitMinutes = Math.abs(diff);
+            }
+        }
+
+        const appliedPercent = isHolidayOrSunday ? rates.sundayPercent : rates.overtimePercent;
+        const overtimeValue = (overtimeMinutes / 60) * rates.baseHourlyRate * (1 + appliedPercent / 100);
+
+        return {
+            workedMinutes,
+            expectedMinutes,
+            overtimeMinutes,
+            deficitMinutes,
+            overtimeValue,
+            appliedPercent,
+            incomplete,
+            isHolidayOrSunday,
+            dayOfWeek,
+            statusNote
+        };
+    },
+
+    renderMyTimesheetTable(records) {
+        const tbody = document.getElementById('ts-my-tbody');
+        if (!tbody) return;
+
+        let totalWorked = 0;
+        let totalOvertime = 0;
+        let totalDeficit = 0;
+
+        if (!records || records.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:28px;">Nenhum registro de ponto encontrado neste mês.</td></tr>';
+        } else {
+            tbody.innerHTML = '';
+            records.forEach(rec => {
+                const m = this.calculateDayMetrics(rec, this.currentUserProfile);
+                totalWorked += m.workedMinutes;
+                totalOvertime += m.overtimeMinutes;
+                totalDeficit += m.deficitMinutes;
+
+                const [y, mo, d] = (rec.date || '').split('-');
+                const dateLabel = d ? `${d}/${mo}/${y}` : rec.date;
+                const weekNames = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+                const weekBadge = weekNames[m.dayOfWeek] || '';
+
+                let statusBadge = '<span style="background:#ECFDF5; color:#059669; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Normal</span>';
+                if (m.statusNote === 'falta') statusBadge = '<span style="background:#FEE2E2; color:#DC2626; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Falta</span>';
+                else if (m.statusNote === 'folga') statusBadge = '<span style="background:#E0F2FE; color:#0284C7; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Folga</span>';
+                else if (m.statusNote === 'atestado') statusBadge = '<span style="background:#F3E8FF; color:#7C3AED; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Atestado</span>';
+                else if (m.incomplete) statusBadge = '<span style="background:#FEF3C7; color:#D97706; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Incompleto</span>';
+
+                const tr = document.createElement('tr');
+                tr.innerHTML = `
+                    <td><strong>${dateLabel}</strong> <small style="color:var(--text-muted);">(${weekBadge})</small></td>
+                    <td>${this.formatPunchesHtml(rec)}</td>
+                    <td><strong>${this.formatMinutes(m.workedMinutes)}</strong></td>
+                    <td style="color:${m.overtimeMinutes > 0 ? '#10B981' : 'var(--text-muted)'}; font-weight:${m.overtimeMinutes > 0 ? '700' : '400'};">${m.overtimeMinutes > 0 ? '+' + this.formatMinutes(m.overtimeMinutes) : '-'}</td>
+                    <td>${statusBadge}${rec.editReason ? `<div style="font-size:10px; color:var(--text-muted); margin-top:2px;"><i class="fas fa-pen"></i> ${rec.editReason}</div>` : ''}</td>
+                `;
+                tbody.appendChild(tr);
+            });
+        }
+
+        const setEl = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+        setEl('ts-my-total-worked', this.formatMinutes(totalWorked));
+        setEl('ts-my-total-overtime', this.formatMinutes(totalOvertime, true));
+        setEl('ts-my-total-balance', this.formatMinutes(totalOvertime - totalDeficit, true));
+    },
+
+    // --- FOLHA DA EQUIPE (ADMIN / GERENTE AUTORIZADO) ---
+
+    async loadTeamTimesheet() {
+        if (!db || !this.canCurrentUserViewTeamTimesheet()) return;
+
+        const startInput = document.getElementById('ts-team-start');
+        const endInput = document.getElementById('ts-team-end');
+        const now = new Date();
+        const defaultStart = `${this.getLocalMonthISO(now)}-01`;
+        const defaultEnd = this.getLocalDateISO(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+
+        const startDate = (startInput && startInput.value) ? startInput.value : defaultStart;
+        const endDate = (endInput && endInput.value) ? endInput.value : defaultEnd;
+        if (startInput && !startInput.value) startInput.value = startDate;
+        if (endInput && !endInput.value) endInput.value = endDate;
+
+        const users = await this.ensureTimesheetUsersLoaded();
+        const role = this.currentUserProfile?.role;
+        const myStore = this.currentUserProfile?.storeId || 'loja_1';
+
+        // Popular dropdown de colaboradores se necessário
+        const userSelect = document.getElementById('ts-team-user');
+        const storeSelect = document.getElementById('ts-team-store');
+        const selectedStore = role === 'admin' ? (storeSelect ? storeSelect.value : 'all') : myStore;
+
+        if (userSelect) {
+            const prevVal = userSelect.value || 'all';
+            userSelect.innerHTML = '<option value="all">Todos os Colaboradores</option>';
+            users
+                .filter(u => selectedStore === 'all' || u.storeId === selectedStore)
+                .sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+                .forEach(u => {
+                    const opt = document.createElement('option');
+                    opt.value = u.id;
+                    opt.textContent = u.name || u.email;
+                    userSelect.appendChild(opt);
+                });
+            if ([...userSelect.options].some(o => o.value === prevVal)) {
+                userSelect.value = prevVal;
+            }
+        }
+
+        const selectedUserId = userSelect ? userSelect.value : 'all';
+
+        try {
+            let query = db.collection('time_records');
+            if (startDate && endDate) {
+                query = query.where('date', '>=', startDate).where('date', '<=', endDate);
+            } else if (startDate) {
+                query = query.where('date', '>=', startDate);
+            } else if (endDate) {
+                query = query.where('date', '<=', endDate);
+            }
+
+            const snap = await query.get();
+
+            let records = [];
+            snap.forEach(doc => records.push({ id: doc.id, ...doc.data() }));
+
+            // Filtragem por loja e usuário
+            records = records.filter(r => {
+                const userObj = users.find(u => u.id === r.userId);
+                const rStore = userObj?.storeId || r.storeId || 'loja_1';
+                if (selectedStore !== 'all' && rStore !== selectedStore) return false;
+                if (selectedUserId !== 'all' && r.userId !== selectedUserId) return false;
+                return true;
+            });
+
+            records.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (a.userName || '').localeCompare(b.userName || ''));
+            this.timesheetRecords = records;
+
+            this.renderTeamTimesheetDashboard(records, users, selectedStore, selectedUserId);
+        } catch (e) {
+            console.error('Erro ao carregar folha da equipe:', e);
+            if (typeof this.showToast === 'function') this.showToast('Erro ao carregar folha de ponto da equipe.', 'error');
+        }
+    },
+
+    renderTeamTimesheetDashboard(records, users, selectedStore, selectedUserId) {
+        const showValues = this.canCurrentUserSeeTimesheetValues();
+        const isAdmin = this.currentUserProfile?.role === 'admin';
+
+        // Controla exibição da coluna/card de valores R$
+        const valCard = document.getElementById('ts-kpi-value-card');
+        if (valCard) valCard.style.display = showValues ? 'flex' : 'none';
+        document.querySelectorAll('.ts-value-col').forEach(el => {
+            el.style.display = showValues ? '' : 'none';
+        });
+
+        // Agregação por colaborador
+        const byUser = {};
+        let grandWorked = 0;
+        let grandOvertime = 0;
+        let grandDeficit = 0;
+        let grandOvertimeValue = 0;
+
+        records.forEach(rec => {
+            const userObj = users.find(u => u.id === rec.userId) || { id: rec.userId, name: rec.userName, storeId: rec.storeId };
+            const m = this.calculateDayMetrics(rec, userObj);
+
+            grandWorked += m.workedMinutes;
+            grandOvertime += m.overtimeMinutes;
+            grandDeficit += m.deficitMinutes;
+            grandOvertimeValue += m.overtimeValue;
+
+            if (!byUser[rec.userId]) {
+                byUser[rec.userId] = {
+                    userId: rec.userId,
+                    userName: userObj.name || rec.userName || 'Sem nome',
+                    storeId: userObj.storeId || rec.storeId || 'loja_1',
+                    days: 0,
+                    worked: 0,
+                    overtime: 0,
+                    deficit: 0,
+                    overtimeValue: 0,
+                    incompleteDays: 0
+                };
+            }
+            const agg = byUser[rec.userId];
+            agg.days += 1;
+            agg.worked += m.workedMinutes;
+            agg.overtime += m.overtimeMinutes;
+            agg.deficit += m.deficitMinutes;
+            agg.overtimeValue += m.overtimeValue;
+            if (m.incomplete) agg.incompleteDays += 1;
+        });
+
+        // KPIs
+        const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+        setTxt('ts-kpi-worked', this.formatMinutes(grandWorked));
+        setTxt('ts-kpi-overtime', this.formatMinutes(grandOvertime, true));
+        setTxt('ts-kpi-deficit', this.formatMinutes(grandDeficit));
+        setTxt('ts-kpi-overtime-value', `R$ ${grandOvertimeValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+
+        // Tabela Resumo por Colaborador
+        const summaryBody = document.getElementById('ts-team-summary-body');
+        if (summaryBody) {
+            const summaryList = Object.values(byUser).sort((a, b) => a.userName.localeCompare(b.userName));
+            if (summaryList.length === 0) {
+                summaryBody.innerHTML = `<tr><td colspan="${showValues ? 8 : 7}" style="text-align:center; color:var(--text-muted); padding:24px;">Nenhum registro de ponto para os filtros selecionados.</td></tr>`;
+            } else {
+                summaryBody.innerHTML = '';
+                summaryList.forEach(item => {
+                    const balance = item.overtime - item.deficit;
+                    const storeLabel = item.storeId === 'loja_2' ? 'Loja 2' : (item.storeId === 'all' ? 'Global' : 'Loja 1');
+                    const tr = document.createElement('tr');
+                    tr.innerHTML = `
+                        <td>
+                            <strong>${item.userName}</strong>
+                            ${item.incompleteDays > 0 ? `<span style="margin-left:6px; background:#FEF3C7; color:#B45309; padding:2px 6px; border-radius:4px; font-size:10px; font-weight:600;" title="Dias com marcação incompleta">${item.incompleteDays} pend.</span>` : ''}
+                        </td>
+                        <td>${storeLabel}</td>
+                        <td style="text-align:center;">${item.days}</td>
+                        <td><strong>${this.formatMinutes(item.worked)}</strong></td>
+                        <td style="color:#10B981; font-weight:700;">${item.overtime > 0 ? '+' + this.formatMinutes(item.overtime) : '00h 00m'}</td>
+                        <td style="color:${item.deficit > 0 ? '#EF4444' : 'var(--text-muted)'};">${item.deficit > 0 ? '-' + this.formatMinutes(item.deficit) : '00h 00m'}</td>
+                        <td style="font-weight:700; color:${balance >= 0 ? '#10B981' : '#EF4444'};">${this.formatMinutes(balance, true)}</td>
+                        <td class="ts-value-col" style="${showValues ? '' : 'display:none;'} font-weight:700; color:var(--primary);">R$ ${item.overtimeValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                    `;
+                    summaryBody.appendChild(tr);
+                });
+            }
+        }
+
+        // Tabela Detalhada Dia a Dia
+        const detailBody = document.getElementById('ts-team-detail-body');
+        if (detailBody) {
+            if (records.length === 0) {
+                detailBody.innerHTML = `<tr><td colspan="${showValues ? 7 : 6}" style="text-align:center; color:var(--text-muted); padding:24px;">Sem lançamentos detalhados neste período.</td></tr>`;
+            } else {
+                detailBody.innerHTML = '';
+                const weekNames = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+                records.forEach(rec => {
+                    const userObj = users.find(u => u.id === rec.userId) || { id: rec.userId, name: rec.userName };
+                    const m = this.calculateDayMetrics(rec, userObj);
+                    const [y, mo, d] = (rec.date || '').split('-');
+                    const dateLabel = d ? `${d}/${mo}/${y}` : rec.date;
+
+                    let statusBadge = '<span style="background:#ECFDF5; color:#059669; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Normal</span>';
+                    if (m.statusNote === 'falta') statusBadge = '<span style="background:#FEE2E2; color:#DC2626; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Falta</span>';
+                    else if (m.statusNote === 'folga') statusBadge = '<span style="background:#E0F2FE; color:#0284C7; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Folga</span>';
+                    else if (m.statusNote === 'atestado') statusBadge = '<span style="background:#F3E8FF; color:#7C3AED; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Atestado</span>';
+                    else if (m.statusNote === 'feriado') statusBadge = '<span style="background:#DBEAFE; color:#1D4ED8; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Feriado</span>';
+                    else if (m.incomplete) statusBadge = '<span style="background:#FEF3C7; color:#D97706; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Incompleto</span>';
+
+                    const tr = document.createElement('tr');
+                    tr.innerHTML = `
+                        <td><strong>${dateLabel}</strong> <small style="color:var(--text-muted);">(${weekNames[m.dayOfWeek] || ''})</small></td>
+                        <td><strong>${userObj.name || rec.userName || '-'}</strong></td>
+                        <td>${this.formatPunchesHtml(rec)}</td>
+                        <td><strong>${this.formatMinutes(m.workedMinutes)}</strong></td>
+                        <td style="color:${m.overtimeMinutes > 0 ? '#10B981' : 'var(--text-muted)'}; font-weight:${m.overtimeMinutes > 0 ? '700' : '400'};">
+                            ${m.overtimeMinutes > 0 ? `+${this.formatMinutes(m.overtimeMinutes)} <small>(${m.appliedPercent}%)</small>` : '-'}
+                        </td>
+                        <td class="ts-value-col" style="${showValues ? '' : 'display:none;'} font-weight:600; color:var(--primary);">
+                            ${m.overtimeValue > 0 ? `R$ ${m.overtimeValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '-'}
+                        </td>
+                        <td>
+                            <div style="display:flex; align-items:center; gap:6px; justify-content:space-between;">
+                                <div>
+                                    ${statusBadge}
+                                    ${rec.editReason ? `<div style="font-size:10px; color:var(--text-muted); margin-top:2px;" title="${rec.editReason}"><i class="fas fa-pen"></i> ${rec.editReason}</div>` : ''}
+                                </div>
+                                ${isAdmin ? `<button class="btn-icon" style="color:#3B82F6;" onclick="app.openEditTimesheetModal('${rec.id}')" title="Ajustar Batida"><i class="fas fa-edit"></i></button>` : ''}
+                            </div>
+                        </td>
+                    `;
+                    detailBody.appendChild(tr);
+                });
+            }
+        }
+    },
+
+    // --- AJUSTE MANUAL DE BATIDA (SOMENTE ADMIN) ---
+
+    async openEditTimesheetModal(recordId = null) {
+        if (this.currentUserProfile?.role !== 'admin') return;
+        const overlay = document.getElementById('timesheet-edit-overlay');
+        if (!overlay) return;
+
+        const users = await this.ensureTimesheetUsersLoaded();
+        const userSelect = document.getElementById('ts-edit-user');
+        if (userSelect) {
+            userSelect.innerHTML = '';
+            users.sort((a, b) => (a.name || '').localeCompare(b.name || '')).forEach(u => {
+                const opt = document.createElement('option');
+                opt.value = u.id;
+                opt.textContent = u.name || u.email;
+                userSelect.appendChild(opt);
+            });
+        }
+
+        const rec = recordId ? this.timesheetRecords.find(r => r.id === recordId) : null;
+        document.getElementById('ts-edit-id').value = rec ? rec.id : '';
+        if (userSelect) {
+            userSelect.value = rec ? rec.userId : (users[0]?.id || '');
+            userSelect.disabled = !!rec;
+        }
+        const dateEl = document.getElementById('ts-edit-date');
+        if (dateEl) {
+            dateEl.value = rec ? rec.date : this.getLocalDateISO();
+            dateEl.disabled = !!rec;
+        }
+        const existingPunches = this.getRecordPunches(rec);
+        document.getElementById('ts-edit-in1').value = existingPunches[0]?.time || '';
+        document.getElementById('ts-edit-out1').value = existingPunches[1]?.time || '';
+        document.getElementById('ts-edit-in2').value = existingPunches[2]?.time || '';
+        document.getElementById('ts-edit-out2').value = existingPunches[3]?.time || '';
+        document.getElementById('ts-edit-status').value = rec?.statusNote || 'normal';
+        document.getElementById('ts-edit-reason').value = rec?.editReason || '';
+
+        const btnDelete = document.getElementById('ts-edit-delete-btn');
+        if (btnDelete) btnDelete.style.display = rec ? 'inline-flex' : 'none';
+
+        overlay.classList.add('active');
+    },
+
+    closeEditTimesheetModal() {
+        const overlay = document.getElementById('timesheet-edit-overlay');
+        if (overlay) overlay.classList.remove('active');
+    },
+
+    async saveManualTimesheet(event) {
+        if (event) event.preventDefault();
+        if (this.currentUserProfile?.role !== 'admin') return;
+
+        const userId = document.getElementById('ts-edit-user').value;
+        const dateVal = document.getElementById('ts-edit-date').value;
+        if (!userId || !dateVal) return;
+
+        const users = this.teamUsersList || [];
+        const userObj = users.find(u => u.id === userId);
+        const docId = `${userId}_${dateVal}`;
+
+        const in1 = document.getElementById('ts-edit-in1').value || '';
+        const out1 = document.getElementById('ts-edit-out1').value || '';
+        const in2 = document.getElementById('ts-edit-in2').value || '';
+        const out2 = document.getElementById('ts-edit-out2').value || '';
+
+        const punches = [];
+        if (in1) punches.push({ type: 'in', time: in1 });
+        if (out1) punches.push({ type: 'out', time: out1 });
+        if (in2) punches.push({ type: 'in', time: in2 });
+        if (out2) punches.push({ type: 'out', time: out2 });
+
+        const payload = {
+            userId,
+            userName: userObj?.name || 'Colaborador',
+            storeId: userObj?.storeId || 'loja_1',
+            date: dateVal,
+            month: dateVal.substring(0, 7),
+            punches,
+            clockIn: in1,
+            lunchOut: (in2 || out2) ? out1 : '',
+            lunchIn: in2,
+            clockOut: out2 || out1,
+            statusNote: document.getElementById('ts-edit-status').value || 'normal',
+            editReason: document.getElementById('ts-edit-reason').value.trim() || 'Ajuste manual pelo Administrador',
+            editedBy: this.currentUserProfile?.name || 'Admin',
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+        };
+
+        try {
+            await db.collection('time_records').doc(docId).set(payload, { merge: true });
+            if (typeof this.showToast === 'function') this.showToast('Registro de ponto salvo com sucesso!', 'success');
+            this.closeEditTimesheetModal();
+            this.loadTeamTimesheet();
+        } catch (e) {
+            console.error('Erro ao salvar ajuste de ponto:', e);
+            if (typeof this.showToast === 'function') this.showToast('Erro ao salvar ajuste: ' + e.message, 'error');
+        }
+    },
+
+    async deleteManualTimesheet() {
+        const docId = document.getElementById('ts-edit-id').value;
+        if (!docId || this.currentUserProfile?.role !== 'admin') return;
+        this.confirmAction(
+            'Excluir Registro de Ponto',
+            'Tem certeza que deseja excluir este registro de ponto?',
+            async () => {
+                try {
+                    await db.collection('time_records').doc(docId).delete();
+                    if (typeof this.showToast === 'function') this.showToast('Registro excluído.', 'success');
+                    this.closeEditTimesheetModal();
+                    this.loadTeamTimesheet();
+                } catch (e) {
+                    if (typeof this.showToast === 'function') this.showToast('Erro ao excluir: ' + e.message, 'error');
+                }
+            }
+        );
+    },
+
+    // --- CONFIGURAÇÕES GLOBAIS E POR COLABORADOR (SOMENTE ADMIN) ---
+
+    populateTimesheetConfigForm() {
+        const cfg = this.timesheetConfig || {};
+        const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+        const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
+
+        setVal('ts-cfg-weekday', cfg.defaultWeekdayHours ?? 8);
+        setVal('ts-cfg-saturday', cfg.defaultSaturdayHours ?? 4);
+        setVal('ts-cfg-tolerance', cfg.toleranceMinutes ?? 10);
+        setVal('ts-cfg-ot-percent', cfg.defaultOvertimePercent ?? 50);
+        setVal('ts-cfg-sun-percent', cfg.sundayOvertimePercent ?? 100);
+        setChk('ts-cfg-managers-view', cfg.managersCanView !== false);
+        setChk('ts-cfg-managers-values', cfg.managersCanSeeValues !== false);
+    },
+
+    async saveTimesheetGlobalConfig(event) {
+        if (event) event.preventDefault();
+        if (this.currentUserProfile?.role !== 'admin') return;
+
+        const newCfg = {
+            defaultWeekdayHours: parseFloat(document.getElementById('ts-cfg-weekday').value) || 8,
+            defaultSaturdayHours: parseFloat(document.getElementById('ts-cfg-saturday').value) || 4,
+            toleranceMinutes: parseInt(document.getElementById('ts-cfg-tolerance').value, 10) || 0,
+            defaultOvertimePercent: parseFloat(document.getElementById('ts-cfg-ot-percent').value) ?? 50,
+            sundayOvertimePercent: parseFloat(document.getElementById('ts-cfg-sun-percent').value) ?? 100,
+            managersCanView: !!document.getElementById('ts-cfg-managers-view').checked,
+            managersCanSeeValues: !!document.getElementById('ts-cfg-managers-values').checked,
+            updatedAt: new Date().toISOString()
+        };
+
+        try {
+            await db.collection('settings').doc('timesheet_config').set(newCfg, { merge: true });
+            this.timesheetConfig = { ...this.timesheetConfig, ...newCfg };
+            if (typeof this.showToast === 'function') this.showToast('Regras de ponto salvas com sucesso!', 'success');
+        } catch (e) {
+            console.error('Erro ao salvar configurações de ponto:', e);
+            if (typeof this.showToast === 'function') this.showToast('Erro ao salvar regras: ' + e.message, 'error');
+        }
+    },
+
+    async renderTimesheetUsersConfigTable() {
+        const tbody = document.getElementById('ts-cfg-users-body');
+        if (!tbody) return;
+        const users = await this.ensureTimesheetUsersLoaded();
+        tbody.innerHTML = '';
+
+        users.sort((a, b) => (a.name || '').localeCompare(b.name || '')).forEach(u => {
+            const roleLabel = u.role === 'admin' ? 'Admin' : (u.role === 'manager' ? 'Gerente' : 'Consultor');
+            const storeLabel = u.storeId === 'loja_2' ? 'Loja 2' : (u.storeId === 'all' ? 'Global' : 'Loja 1');
+            const salary = u.salary || '';
+            const otPerc = u.overtimePercent !== undefined && u.overtimePercent !== null ? u.overtimePercent : '';
+            const wdHours = u.weekdayHours !== undefined && u.weekdayHours !== null ? u.weekdayHours : '';
+            const satHours = u.saturdayHours !== undefined && u.saturdayHours !== null ? u.saturdayHours : '';
+            const canView = u.canViewTimesheet !== false;
+
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td><strong>${u.name || u.email}</strong><br><small style="color:var(--text-muted);">${roleLabel} &bull; ${storeLabel}</small></td>
+                <td><input type="number" id="ts-u-sal-${u.id}" value="${salary}" placeholder="Ex: 1800" step="0.01" min="0" style="width:105px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px;"></td>
+                <td><input type="number" id="ts-u-ot-${u.id}" value="${otPerc}" placeholder="${this.timesheetConfig.defaultOvertimePercent}%" step="1" min="0" style="width:72px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px;"></td>
+                <td><input type="number" id="ts-u-wd-${u.id}" value="${wdHours}" placeholder="${this.timesheetConfig.defaultWeekdayHours}h" step="0.5" min="0" max="24" style="width:68px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px;"></td>
+                <td><input type="number" id="ts-u-sat-${u.id}" value="${satHours}" placeholder="${this.timesheetConfig.defaultSaturdayHours}h" step="0.5" min="0" max="24" style="width:68px; padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px;"></td>
+                <td style="text-align:center;">
+                    ${u.role === 'manager'
+                        ? `<label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; font-size:12px;">
+                               <input type="checkbox" id="ts-u-perm-${u.id}" ${canView ? 'checked' : ''} style="width:16px; height:16px; cursor:pointer;"> Ver Ponto
+                           </label>`
+                        : `<span style="font-size:11px; color:var(--text-muted);">${u.role === 'admin' ? 'Acesso Total' : 'Apenas Próprio'}</span>`
+                    }
+                </td>
+                <td style="text-align:center;">
+                    <button type="button" class="btn-primary" style="padding:6px 12px; font-size:12px;" onclick="app.saveUserTimesheetSettings('${u.id}')">
+                        <i class="fas fa-save"></i> Salvar
+                    </button>
+                </td>
+            `;
+            tbody.appendChild(tr);
+        });
+    },
+
+    async saveUserTimesheetSettings(userId) {
+        if (this.currentUserProfile?.role !== 'admin') return;
+        const salVal = document.getElementById(`ts-u-sal-${userId}`)?.value ?? '';
+        const otVal = document.getElementById(`ts-u-ot-${userId}`)?.value ?? '';
+        const wdVal = document.getElementById(`ts-u-wd-${userId}`)?.value ?? '';
+        const satVal = document.getElementById(`ts-u-sat-${userId}`)?.value ?? '';
+        const permEl = document.getElementById(`ts-u-perm-${userId}`);
+
+        const updateData = {
+            salary: salVal !== '' ? parseFloat(salVal) : null,
+            overtimePercent: otVal !== '' ? parseFloat(otVal) : null,
+            weekdayHours: wdVal !== '' ? parseFloat(wdVal) : null,
+            saturdayHours: satVal !== '' ? parseFloat(satVal) : null
+        };
+        if (permEl) {
+            updateData.canViewTimesheet = !!permEl.checked;
+        }
+
+        try {
+            await db.collection('users').doc(userId).set(updateData, { merge: true });
+            const localUser = (this.teamUsersList || []).find(u => u.id === userId);
+            if (localUser) Object.assign(localUser, updateData);
+            if (typeof this.showToast === 'function') this.showToast('Parâmetros do colaborador salvos!', 'success');
+        } catch (e) {
+            console.error('Erro ao salvar parâmetros do colaborador:', e);
+            if (typeof this.showToast === 'function') this.showToast('Erro ao salvar: ' + e.message, 'error');
+        }
+    },
+
+    // --- EXPORTAÇÃO CSV E IMPRESSÃO ---
+
+    exportTimesheetCSV() {
+        const records = this.timesheetRecords || [];
+        if (records.length === 0) {
+            if (typeof this.showToast === 'function') this.showToast('Nenhum dado para exportar.', 'error');
+            return;
+        }
+        const showValues = this.canCurrentUserSeeTimesheetValues();
+        const users = this.teamUsersList || [];
+        const headers = ['Data', 'Colaborador', 'Marcacoes', 'Trabalhado', 'Hora Extra', 'Status'];
+        if (showValues) headers.push('Valor H. Extra (R$)');
+
+        const rows = [headers.join(';')];
+        records.forEach(rec => {
+            const u = users.find(x => x.id === rec.userId) || { name: rec.userName };
+            const m = this.calculateDayMetrics(rec, u);
+            const cols = [
+                rec.date || '',
+                `"${(u.name || rec.userName || '').replace(/"/g, '""')}"`,
+                `"${this.formatPunchesText(rec)}"`,
+                this.formatMinutes(m.workedMinutes),
+                m.overtimeMinutes > 0 ? this.formatMinutes(m.overtimeMinutes) : '00h 00m',
+                m.incomplete ? 'Incompleto' : (m.statusNote || 'normal')
+            ];
+            if (showValues) cols.push(m.overtimeValue.toFixed(2).replace('.', ','));
+            rows.push(cols.join(';'));
+        });
+
+        const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const sVal = document.getElementById('ts-team-start')?.value || this.getLocalMonthISO();
+        const eVal = document.getElementById('ts-team-end')?.value || '';
+        a.href = url;
+        a.download = `folha_ponto_${sVal}${eVal ? '_a_' + eVal : ''}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+    },
+
+    printTimesheetReport() {
+        const records = this.timesheetRecords || [];
+        const users = this.teamUsersList || [];
+        const showValues = this.canCurrentUserSeeTimesheetValues();
+        const sVal = document.getElementById('ts-team-start')?.value || '';
+        const eVal = document.getElementById('ts-team-end')?.value || '';
+        const monthVal = (sVal && eVal) ? `${sVal.split('-').reverse().join('/')} até ${eVal.split('-').reverse().join('/')}` : this.getLocalMonthISO();
+
+        let rowsHtml = '';
+        let totalWorked = 0, totalOt = 0, totalVal = 0;
+
+        records.forEach(rec => {
+            const u = users.find(x => x.id === rec.userId) || { name: rec.userName };
+            const m = this.calculateDayMetrics(rec, u);
+            totalWorked += m.workedMinutes;
+            totalOt += m.overtimeMinutes;
+            totalVal += m.overtimeValue;
+            const [y, mo, d] = (rec.date || '').split('-');
+            rowsHtml += `
+                <tr>
+                    <td>${d ? `${d}/${mo}/${y}` : rec.date}</td>
+                    <td>${u.name || rec.userName || '-'}</td>
+                    <td>${this.formatPunchesText(rec)}</td>
+                    <td>${this.formatMinutes(m.workedMinutes)}</td>
+                    <td>${m.overtimeMinutes > 0 ? '+' + this.formatMinutes(m.overtimeMinutes) : '-'}</td>
+                    ${showValues ? `<td>R$ ${m.overtimeValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>` : ''}
+                </tr>
+            `;
+        });
+
+        const win = window.open('', '_blank');
+        if (!win) return;
+        win.document.write(`
+            <!DOCTYPE html>
+            <html lang="pt-BR">
+            <head>
+                <meta charset="UTF-8">
+                <title>Espelho de Ponto - ${monthVal}</title>
+                <style>
+                    body { font-family: Arial, sans-serif; padding: 24px; color: #1E293B; }
+                    h2 { margin: 0 0 4px 0; }
+                    p { margin: 0 0 16px 0; color: #64748B; font-size: 13px; }
+                    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+                    th, td { border: 1px solid #CBD5E1; padding: 8px; text-align: left; }
+                    th { background: #F1F5F9; }
+                    .totals { margin-top: 16px; font-size: 14px; display: flex; gap: 24px; font-weight: bold; }
+                </style>
+            </head>
+            <body>
+                <h2>Espelho de Ponto Mensal</h2>
+                <p>Competência: ${monthVal} &bull; Gerado em ${new Date().toLocaleString('pt-BR')}</p>
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Data</th><th>Colaborador</th><th>Marcações (Entrada / Saída)</th><th>Trabalhado</th><th>H. Extra</th>
+                            ${showValues ? '<th>Valor H. Extra</th>' : ''}
+                        </tr>
+                    </thead>
+                    <tbody>${rowsHtml || '<tr><td colspan="6">Sem registros.</td></tr>'}</tbody>
+                </table>
+                <div class="totals">
+                    <span>Total Trabalhado: ${this.formatMinutes(totalWorked)}</span>
+                    <span>Total Horas Extras: +${this.formatMinutes(totalOt)}</span>
+                    ${showValues ? `<span>Total a Pagar (H. Extra): R$ ${totalVal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>` : ''}
+                </div>
+                <script>window.onload = () => { window.print(); };</script>
+            </body>
+            </html>
+        `);
+        win.document.close();
+    }
+};
