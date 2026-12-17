@@ -2034,6 +2034,10 @@
                                     </select>
                                 </div>
                                 <div style="margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap;">
+                                    <button type="button" id="ts-btn-add-folga" class="btn-secondary" onclick="app.openEditTimesheetModal(null, 'folga')"
+                                        style="padding: 8px 14px; font-size: 13px; border: 1px solid #BAE6FD; background: #F0F9FF; color: #0369A1; border-radius: 6px; cursor: pointer; display: none; align-items: center; gap: 6px; font-weight: 600;">
+                                        <i class="fas fa-umbrella-beach"></i> Marcar Folga
+                                    </button>
                                     <button type="button" id="ts-btn-manual-add" class="btn-primary" onclick="app.openEditTimesheetModal()"
                                         style="padding: 8px 14px; font-size: 13px; display: none; align-items: center; gap: 6px;">
                                         <i class="fas fa-plus"></i> Lançamento Manual
@@ -2042,7 +2046,7 @@
                                         style="padding: 8px 14px; font-size: 13px; border: 1px solid var(--border); background: white; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
                                         <i class="fas fa-file-excel" style="color: #10B981;"></i> Exportar CSV
                                     </button>
-                                    <button type="button" class="btn-secondary" onclick="app.printTimesheetReport()"
+                                    <button type="button" class="btn-secondary" onclick="app.openPrintTimesheetModal()"
                                         style="padding: 8px 14px; font-size: 13px; border: 1px solid var(--border); background: white; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
                                         <i class="fas fa-print" style="color: #3B82F6;"></i> Imprimir
                                     </button>
@@ -2130,7 +2134,8 @@
                     <!-- SUB-ABA 3: CONFIGURAÇÕES E PERMISSÕES (SOMENTE ADMIN) -->
                     <div id="ts-pane-config" style="display: none;">
                         <div class="form-card" style="margin-bottom: 20px;">
-                            <h3 style="margin: 0 0 16px 0; font-size: 16px;"><i class="fas fa-cog" style="color: var(--primary); margin-right: 6px;"></i> Regras Gerais de Jornada e Permissões</h3>
+                            <h3 style="margin: 0 0 6px 0; font-size: 16px;"><i class="fas fa-cog" style="color: var(--primary); margin-right: 6px;"></i> Regras Gerais de Jornada e Permissões</h3>
+                            <p style="margin: 0 0 16px 0; font-size: 12px; color: var(--text-muted);"><i class="fas fa-shield-alt" style="color: #10B981; margin-right: 4px;"></i> Alterações salvas aqui ou na tabela abaixo valem <strong>apenas para os novos registros</strong> a partir do momento da mudança — registros anteriores mantêm as regras vigentes da época.</p>
                             <form onsubmit="app.saveTimesheetGlobalConfig(event)" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px;">
                                 <div class="form-group">
                                     <label>Jornada Seg–Sex (hh:mm)</label>
@@ -3021,6 +3026,40 @@
                     </button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <!-- Timesheet Print Options Modal -->
+    <div id="timesheet-print-overlay" class="login-overlay" style="z-index: 99990;">
+        <div class="login-card" style="max-width: 440px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px;">
+                <h2 style="margin: 0; text-align: left; font-size: 19px;"><i class="fas fa-print" style="color: #3B82F6; margin-right: 8px;"></i> Imprimir Espelho de Ponto</h2>
+                <button class="btn-icon" onclick="app.closePrintTimesheetModal()" style="font-size: 26px; line-height: 1;">&times;</button>
+            </div>
+            <p id="ts-print-summary-text" style="margin: 0 0 16px 0; font-size: 13px; color: var(--text-muted);">Escolha a ordem das datas para impressão do relatório:</p>
+            <div style="display: flex; flex-direction: column; gap: 10px; margin-bottom: 22px;">
+                <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; background: #F8FAFC;">
+                    <input type="radio" name="ts-print-order" value="asc" checked style="width: 17px; height: 17px; cursor: pointer;">
+                    <div>
+                        <div style="font-weight: 600; font-size: 14px; color: var(--text-main);"><i class="fas fa-sort-amount-up" style="color: var(--primary); margin-right: 6px;"></i> Ordem Crescente</div>
+                        <div style="font-size: 12px; color: var(--text-muted);">Do dia mais antigo para o mais recente (ex.: 01/12 &rarr; 31/12)</div>
+                    </div>
+                </label>
+                <label style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; background: #F8FAFC;">
+                    <input type="radio" name="ts-print-order" value="desc" style="width: 17px; height: 17px; cursor: pointer;">
+                    <div>
+                        <div style="font-weight: 600; font-size: 14px; color: var(--text-main);"><i class="fas fa-sort-amount-down" style="color: var(--primary); margin-right: 6px;"></i> Ordem Decrescente</div>
+                        <div style="font-size: 12px; color: var(--text-muted);">Do dia mais recente para o mais antigo (ex.: 31/12 &rarr; 01/12)</div>
+                    </div>
+                </label>
+            </div>
+            <div style="display: flex; gap: 10px;">
+                <button type="button" class="btn-primary" onclick="app.closePrintTimesheetModal()"
+                    style="background: #E2E8F0; color: var(--text-main); flex: 1; justify-content: center; box-shadow: none;">Cancelar</button>
+                <button type="button" class="btn-primary" onclick="app.confirmPrintTimesheetReport()" style="flex: 2; justify-content: center;">
+                    <i class="fas fa-print"></i> Imprimir Relatório
+                </button>
+            </div>
         </div>
     </div>
 

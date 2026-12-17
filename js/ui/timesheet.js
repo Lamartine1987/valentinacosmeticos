@@ -106,12 +106,14 @@ export const timesheetModule = {
         const tabConfigBtn = document.getElementById('ts-tab-btn-config');
         const storeFilterWrap = document.getElementById('ts-team-store-wrap');
         const btnManualAdd = document.getElementById('ts-btn-manual-add');
+        const btnAddFolga = document.getElementById('ts-btn-add-folga');
 
         const canTeam = this.canCurrentUserViewTeamTimesheet();
         if (tabTeamBtn) tabTeamBtn.style.display = canTeam ? 'inline-flex' : 'none';
         if (tabConfigBtn) tabConfigBtn.style.display = role === 'admin' ? 'inline-flex' : 'none';
         if (storeFilterWrap) storeFilterWrap.style.display = role === 'admin' ? 'flex' : 'none';
         if (btnManualAdd) btnManualAdd.style.display = role === 'admin' ? 'inline-flex' : 'none';
+        if (btnAddFolga) btnAddFolga.style.display = role === 'admin' ? 'inline-flex' : 'none';
 
         // Se o gerente perdeu permissão enquanto estava na aba da equipe, volta para Meu Ponto
         if (this.timesheetActiveTab === 'team' && !canTeam) {
@@ -365,6 +367,15 @@ export const timesheetModule = {
                 clockOut: punches.length >= 2 && punches[punches.length - 1].type === 'out' ? punches[punches.length - 1].time : ''
             };
 
+            // Congela as regras vigentes no momento da primeira marcação do dia
+            // para que futuras alterações de lei/salário/jornada não alterem o passado
+            if (!savedData.appliedRules) {
+                mirrorFields.appliedRules = this.buildAppliedRulesSnapshot(this.currentUserProfile);
+            }
+            if (!savedData.createdAt) {
+                mirrorFields.createdAt = new Date().toISOString();
+            }
+
             await docRef.set(mirrorFields, { merge: true });
 
             if (typeof this.showToast === 'function') {
@@ -428,20 +439,156 @@ export const timesheetModule = {
         return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
     },
 
-    getUserTimesheetRates(userObj) {
-        const cfg = this.timesheetConfig || {};
+    extractGlobalCalcRules(cfg = {}) {
+        return {
+            defaultWeekdayHours: this.hoursValueToHHMM(cfg.defaultWeekdayHours) || '08:00',
+            defaultSaturdayHours: this.hoursValueToHHMM(cfg.defaultSaturdayHours) || '04:00',
+            monthlyDivisor: parseFloat(cfg.monthlyDivisor) || 220,
+            toleranceMinutes: parseInt(cfg.toleranceMinutes ?? 10, 10) || 0,
+            defaultOvertimePercent: parseFloat(cfg.defaultOvertimePercent) ?? 50,
+            sundayOvertimePercent: parseFloat(cfg.sundayOvertimePercent) ?? 100
+        };
+    },
+
+    extractUserCalcRules(userObj = {}) {
+        return {
+            salary: userObj && userObj.salary !== undefined && userObj.salary !== null && userObj.salary !== '' ? parseFloat(userObj.salary) : null,
+            hourlyRate: userObj && userObj.hourlyRate !== undefined && userObj.hourlyRate !== null && userObj.hourlyRate !== '' ? parseFloat(userObj.hourlyRate) : null,
+            overtimePercent: userObj && userObj.overtimePercent !== undefined && userObj.overtimePercent !== null && userObj.overtimePercent !== '' ? parseFloat(userObj.overtimePercent) : null,
+            weekdayHours: userObj && userObj.weekdayHours !== undefined && userObj.weekdayHours !== null && userObj.weekdayHours !== '' ? this.hoursValueToHHMM(userObj.weekdayHours) : null,
+            saturdayHours: userObj && userObj.saturdayHours !== undefined && userObj.saturdayHours !== null && userObj.saturdayHours !== '' ? this.hoursValueToHHMM(userObj.saturdayHours) : null
+        };
+    },
+
+    getTimestampMs(val) {
+        if (!val) return null;
+        if (typeof val === 'number' && !isNaN(val)) return val;
+        if (typeof val === 'string') {
+            const ms = Date.parse(val);
+            return isNaN(ms) ? null : ms;
+        }
+        if (typeof val.toDate === 'function') {
+            return val.toDate().getTime();
+        }
+        if (typeof val.seconds === 'number') {
+            return val.seconds * 1000;
+        }
+        return null;
+    },
+
+    getRecordRefTimeMs(record) {
+        if (!record) return null;
+        const createdMs = this.getTimestampMs(record.createdAt);
+        if (createdMs !== null) return createdMs;
+        const punchServerMs = this.getTimestampMs(record.lastPunchServerTs);
+        if (punchServerMs !== null) return punchServerMs;
+        if (record.date && typeof record.date === 'string') {
+            const [y, m, d] = record.date.split('-').map(Number);
+            if (!isNaN(y) && !isNaN(m) && !isNaN(d)) {
+                const punches = this.getRecordPunches(record);
+                if (punches.length > 0 && punches[0].time && punches[0].time.includes(':')) {
+                    const [hh, mm] = punches[0].time.split(':').map(Number);
+                    if (!isNaN(hh) && !isNaN(mm)) {
+                        return new Date(y, m - 1, d, hh, mm, 0).getTime();
+                    }
+                }
+                const updatedMs = this.getTimestampMs(record.updatedAt);
+                if (updatedMs !== null && this.getLocalDateISO(new Date(updatedMs)) === record.date) {
+                    return updatedMs;
+                }
+                // Sem horário específico no dia: assume 00:00 do dia para não herdar mudança feita depois
+                return new Date(y, m - 1, d, 0, 0, 0).getTime();
+            }
+        }
+        return null;
+    },
+
+    pickHistoricalEntry(historyArr, record) {
+        if (!Array.isArray(historyArr) || historyArr.length === 0 || !record || !record.date) return null;
+        const recDate = record.date;
+        const recMs = this.getRecordRefTimeMs(record);
+        const sorted = [...historyArr].sort((a, b) => {
+            const dCmp = (a.effectiveFrom || '').localeCompare(b.effectiveFrom || '');
+            if (dCmp !== 0) return dCmp;
+            return (a.changedAt || '').localeCompare(b.changedAt || '');
+        });
+
+        let chosen = null;
+        for (const entry of sorted) {
+            const effDate = entry.effectiveFrom || '1970-01-01';
+            if (effDate < recDate) {
+                chosen = entry;
+            } else if (effDate === recDate) {
+                const changedMs = this.getTimestampMs(entry.changedAt);
+                if (changedMs === null || (recMs !== null && recMs >= changedMs)) {
+                    chosen = entry;
+                }
+            }
+        }
+        return chosen || sorted[0];
+    },
+
+    buildAppliedRulesSnapshot(userObj, record = null) {
+        const rates = this.getUserTimesheetRates(userObj, record);
+        return {
+            weekdayMinutes: rates.weekdayMinutes,
+            saturdayMinutes: rates.saturdayMinutes,
+            monthlyDivisor: rates.monthlyDivisor,
+            salary: rates.salary,
+            baseHourlyRate: rates.baseHourlyRate,
+            overtimePercent: rates.overtimePercent,
+            sundayPercent: rates.sundayPercent,
+            toleranceMinutes: rates.toleranceMinutes
+        };
+    },
+
+    getUserTimesheetRates(userObj, record = null) {
+        // Prioridade 1: snapshot congelado no próprio registro de ponto (nunca muda após salvo)
+        if (record && record.appliedRules && typeof record.appliedRules === 'object') {
+            const snap = record.appliedRules;
+            const weekdayMinutes = typeof snap.weekdayMinutes === 'number' ? snap.weekdayMinutes : this.hoursValueToMinutes(snap.weekdayHours, 8 * 60);
+            const saturdayMinutes = typeof snap.saturdayMinutes === 'number' ? snap.saturdayMinutes : this.hoursValueToMinutes(snap.saturdayHours, 4 * 60);
+            const monthlyDivisor = parseFloat(snap.monthlyDivisor) || 220;
+            const salary = parseFloat(snap.salary) || 0;
+            const baseHourlyRate = typeof snap.baseHourlyRate === 'number' ? snap.baseHourlyRate : (salary > 0 ? salary / monthlyDivisor : 0);
+            const overtimePercent = snap.overtimePercent !== undefined && snap.overtimePercent !== null ? parseFloat(snap.overtimePercent) : 50;
+            const sundayPercent = snap.sundayPercent !== undefined && snap.sundayPercent !== null ? parseFloat(snap.sundayPercent) : 100;
+            const toleranceMinutes = snap.toleranceMinutes !== undefined && snap.toleranceMinutes !== null ? parseInt(snap.toleranceMinutes, 10) : 10;
+
+            return {
+                weekdayMinutes,
+                saturdayMinutes,
+                weekdayHours: weekdayMinutes / 60,
+                saturdayHours: saturdayMinutes / 60,
+                monthlyDivisor,
+                salary,
+                baseHourlyRate,
+                overtimePercent,
+                sundayPercent,
+                toleranceMinutes
+            };
+        }
+
+        // Prioridade 2: para registros antigos sem snapshot, resolve pela regra vigente na data/hora do registro
+        const baseCfg = this.timesheetConfig || {};
+        const histGlobal = record ? this.pickHistoricalEntry(baseCfg.rulesHistory, record) : null;
+        const cfg = histGlobal ? { ...baseCfg, ...histGlobal } : baseCfg;
+
+        const histUser = (record && userObj) ? this.pickHistoricalEntry(userObj.rulesHistory, record) : null;
+        const effectiveUser = histUser ? { ...userObj, ...histUser } : userObj;
+
         const defaultWeekdayMinutes = this.hoursValueToMinutes(cfg.defaultWeekdayHours, 8 * 60);
         const defaultSaturdayMinutes = this.hoursValueToMinutes(cfg.defaultSaturdayHours, 4 * 60);
-        const weekdayMinutes = (userObj && userObj.weekdayHours !== undefined && userObj.weekdayHours !== null && userObj.weekdayHours !== '')
-            ? this.hoursValueToMinutes(userObj.weekdayHours, defaultWeekdayMinutes) : defaultWeekdayMinutes;
-        const saturdayMinutes = (userObj && userObj.saturdayHours !== undefined && userObj.saturdayHours !== null && userObj.saturdayHours !== '')
-            ? this.hoursValueToMinutes(userObj.saturdayHours, defaultSaturdayMinutes) : defaultSaturdayMinutes;
-        const salary = (userObj && userObj.salary) ? parseFloat(userObj.salary) : 0;
-        const customHourly = (userObj && userObj.hourlyRate) ? parseFloat(userObj.hourlyRate) : 0;
+        const weekdayMinutes = (effectiveUser && effectiveUser.weekdayHours !== undefined && effectiveUser.weekdayHours !== null && effectiveUser.weekdayHours !== '')
+            ? this.hoursValueToMinutes(effectiveUser.weekdayHours, defaultWeekdayMinutes) : defaultWeekdayMinutes;
+        const saturdayMinutes = (effectiveUser && effectiveUser.saturdayHours !== undefined && effectiveUser.saturdayHours !== null && effectiveUser.saturdayHours !== '')
+            ? this.hoursValueToMinutes(effectiveUser.saturdayHours, defaultSaturdayMinutes) : defaultSaturdayMinutes;
+        const salary = (effectiveUser && effectiveUser.salary) ? parseFloat(effectiveUser.salary) : 0;
+        const customHourly = (effectiveUser && effectiveUser.hourlyRate) ? parseFloat(effectiveUser.hourlyRate) : 0;
         const monthlyDivisor = parseFloat(cfg.monthlyDivisor) || 220;
         const baseHourlyRate = customHourly > 0 ? customHourly : (salary > 0 ? salary / monthlyDivisor : 0);
-        const overtimePercent = (userObj && userObj.overtimePercent !== undefined && userObj.overtimePercent !== null && userObj.overtimePercent !== '')
-            ? parseFloat(userObj.overtimePercent) : (parseFloat(cfg.defaultOvertimePercent) ?? 50);
+        const overtimePercent = (effectiveUser && effectiveUser.overtimePercent !== undefined && effectiveUser.overtimePercent !== null && effectiveUser.overtimePercent !== '')
+            ? parseFloat(effectiveUser.overtimePercent) : (parseFloat(cfg.defaultOvertimePercent) ?? 50);
         const sundayPercent = parseFloat(cfg.sundayOvertimePercent) ?? 100;
         const toleranceMinutes = parseInt(cfg.toleranceMinutes ?? 10, 10) || 0;
 
@@ -459,8 +606,37 @@ export const timesheetModule = {
         };
     },
 
+    buildFolgaNumberMap(records) {
+        const map = {};
+        if (!Array.isArray(records) || records.length === 0) return map;
+        const folgas = records
+            .filter(r => r && r.statusNote === 'folga')
+            .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+        const countByUser = {};
+        folgas.forEach(r => {
+            const uid = r.userId || '_default';
+            countByUser[uid] = (countByUser[uid] || 0) + 1;
+            const key = r.id || `${uid}_${r.date}`;
+            map[key] = countByUser[uid];
+        });
+        return map;
+    },
+
+    getStatusDisplayLabel(rec, metrics, folgaMap = {}) {
+        const key = rec?.id || `${rec?.userId || '_default'}_${rec?.date || ''}`;
+        if (metrics.statusNote === 'folga') {
+            const num = folgaMap[key];
+            return num ? `${num}ª Folga` : 'Folga';
+        }
+        if (metrics.statusNote === 'falta') return 'Falta';
+        if (metrics.statusNote === 'atestado') return 'Atestado';
+        if (metrics.statusNote === 'feriado') return 'Feriado';
+        if (metrics.incomplete) return 'Incompleto';
+        return 'Normal';
+    },
+
     calculateDayMetrics(record, userObj) {
-        const rates = this.getUserTimesheetRates(userObj);
+        const rates = this.getUserTimesheetRates(userObj, record);
         const statusNote = record.statusNote || 'normal';
 
         let dayOfWeek = 1;
@@ -543,6 +719,7 @@ export const timesheetModule = {
             tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:28px;">Nenhum registro de ponto encontrado neste mês.</td></tr>';
         } else {
             tbody.innerHTML = '';
+            const folgaMap = this.buildFolgaNumberMap(records);
             records.forEach(rec => {
                 const m = this.calculateDayMetrics(rec, this.currentUserProfile);
                 totalWorked += m.workedMinutes;
@@ -553,11 +730,13 @@ export const timesheetModule = {
                 const dateLabel = d ? `${d}/${mo}/${y}` : rec.date;
                 const weekNames = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
                 const weekBadge = weekNames[m.dayOfWeek] || '';
+                const statusLabel = this.getStatusDisplayLabel(rec, m, folgaMap);
 
                 let statusBadge = '<span style="background:#ECFDF5; color:#059669; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Normal</span>';
                 if (m.statusNote === 'falta') statusBadge = '<span style="background:#FEE2E2; color:#DC2626; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Falta</span>';
-                else if (m.statusNote === 'folga') statusBadge = '<span style="background:#E0F2FE; color:#0284C7; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Folga</span>';
+                else if (m.statusNote === 'folga') statusBadge = `<span style="background:#E0F2FE; color:#0284C7; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">${statusLabel}</span>`;
                 else if (m.statusNote === 'atestado') statusBadge = '<span style="background:#F3E8FF; color:#7C3AED; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Atestado</span>';
+                else if (m.statusNote === 'feriado') statusBadge = '<span style="background:#DBEAFE; color:#1D4ED8; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Feriado</span>';
                 else if (m.incomplete) statusBadge = '<span style="background:#FEF3C7; color:#D97706; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Incompleto</span>';
 
                 const tr = document.createElement('tr');
@@ -661,14 +840,44 @@ export const timesheetModule = {
 
     computeUserPeriodTotals(agg, userObj) {
         const compensate = this.timesheetConfig?.compensateDeficits !== false;
-        if (!compensate) {
+        if (!compensate || !(agg.deficit > 0)) {
             return {
                 netOvertime: agg.overtime,
                 payableOvertimeValue: agg.rawOvertimeValue
             };
         }
+
+        // Quando há itens diários com suas próprias regras congeladas, compensa respeitando a taxa exata de cada dia
+        if (Array.isArray(agg.overtimeItems) && agg.overtimeItems.length > 0) {
+            let remDeficit = agg.deficit || 0;
+            const normalItems = agg.overtimeItems
+                .filter(it => !it.isHolidayOrSunday)
+                .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+            const sundayItems = agg.overtimeItems
+                .filter(it => it.isHolidayOrSunday)
+                .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+
+            let netOvertime = 0;
+            let payableOvertimeValue = 0;
+
+            const applyList = (list) => {
+                list.forEach(it => {
+                    const offset = Math.min(it.minutes, remDeficit);
+                    remDeficit -= offset;
+                    const kept = it.minutes - offset;
+                    if (kept > 0) {
+                        netOvertime += kept;
+                        payableOvertimeValue += kept * it.ratePerMinute;
+                    }
+                });
+            };
+
+            applyList(normalItems);
+            applyList(sundayItems);
+            return { netOvertime, payableOvertimeValue };
+        }
+
         const rates = this.getUserTimesheetRates(userObj);
-        // Compensa primeiro as horas extras normais e, se ainda sobrar débito, compensa domingos/feriados
         const normalOt = agg.normalOvertime || 0;
         const sundayOt = agg.sundayOvertime || 0;
         const deficit = agg.deficit || 0;
@@ -689,6 +898,7 @@ export const timesheetModule = {
     renderTeamTimesheetDashboard(records, users, selectedStore, selectedUserId) {
         const showValues = this.canCurrentUserSeeTimesheetValues();
         const isAdmin = this.currentUserProfile?.role === 'admin';
+        const folgaMap = this.buildFolgaNumberMap(records);
 
         // Controla exibição da coluna/card de valores R$
         const valCard = document.getElementById('ts-kpi-value-card');
@@ -724,6 +934,7 @@ export const timesheetModule = {
                     sundayOvertime: 0,
                     deficit: 0,
                     rawOvertimeValue: 0,
+                    overtimeItems: [],
                     overtimeValue: 0,
                     netOvertime: 0,
                     incompleteDays: 0
@@ -737,6 +948,14 @@ export const timesheetModule = {
             else agg.normalOvertime += m.overtimeMinutes;
             agg.deficit += m.deficitMinutes;
             agg.rawOvertimeValue += m.overtimeValue;
+            if (m.overtimeMinutes > 0) {
+                agg.overtimeItems.push({
+                    date: rec.date || '',
+                    minutes: m.overtimeMinutes,
+                    ratePerMinute: m.overtimeValue / m.overtimeMinutes,
+                    isHolidayOrSunday: m.isHolidayOrSunday
+                });
+            }
             if (m.incomplete) agg.incompleteDays += 1;
         });
 
@@ -798,10 +1017,11 @@ export const timesheetModule = {
                     const m = this.calculateDayMetrics(rec, userObj);
                     const [y, mo, d] = (rec.date || '').split('-');
                     const dateLabel = d ? `${d}/${mo}/${y}` : rec.date;
+                    const statusLabel = this.getStatusDisplayLabel(rec, m, folgaMap);
 
                     let statusBadge = '<span style="background:#ECFDF5; color:#059669; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Normal</span>';
                     if (m.statusNote === 'falta') statusBadge = '<span style="background:#FEE2E2; color:#DC2626; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Falta</span>';
-                    else if (m.statusNote === 'folga') statusBadge = '<span style="background:#E0F2FE; color:#0284C7; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Folga</span>';
+                    else if (m.statusNote === 'folga') statusBadge = `<span style="background:#E0F2FE; color:#0284C7; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">${statusLabel}</span>`;
                     else if (m.statusNote === 'atestado') statusBadge = '<span style="background:#F3E8FF; color:#7C3AED; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Atestado</span>';
                     else if (m.statusNote === 'feriado') statusBadge = '<span style="background:#DBEAFE; color:#1D4ED8; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Feriado</span>';
                     else if (m.incomplete) statusBadge = '<span style="background:#FEF3C7; color:#D97706; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Incompleto</span>';
@@ -836,7 +1056,7 @@ export const timesheetModule = {
 
     // --- AJUSTE MANUAL DE BATIDA (SOMENTE ADMIN) ---
 
-    async openEditTimesheetModal(recordId = null) {
+    async openEditTimesheetModal(recordId = null, defaultStatus = 'normal') {
         if (this.currentUserProfile?.role !== 'admin') return;
         const overlay = document.getElementById('timesheet-edit-overlay');
         if (!overlay) return;
@@ -854,9 +1074,11 @@ export const timesheetModule = {
         }
 
         const rec = recordId ? this.timesheetRecords.find(r => r.id === recordId) : null;
+        const filterUserVal = document.getElementById('ts-team-user')?.value;
         document.getElementById('ts-edit-id').value = rec ? rec.id : '';
         if (userSelect) {
-            userSelect.value = rec ? rec.userId : (users[0]?.id || '');
+            const preferredUserId = rec ? rec.userId : (filterUserVal && filterUserVal !== 'all' ? filterUserVal : (users[0]?.id || ''));
+            userSelect.value = preferredUserId;
             userSelect.disabled = !!rec;
         }
         const dateEl = document.getElementById('ts-edit-date');
@@ -869,8 +1091,14 @@ export const timesheetModule = {
         document.getElementById('ts-edit-out1').value = existingPunches[1]?.time || '';
         document.getElementById('ts-edit-in2').value = existingPunches[2]?.time || '';
         document.getElementById('ts-edit-out2').value = existingPunches[3]?.time || '';
-        document.getElementById('ts-edit-status').value = rec?.statusNote || 'normal';
-        document.getElementById('ts-edit-reason').value = rec?.editReason || '';
+        document.getElementById('ts-edit-status').value = rec?.statusNote || defaultStatus || 'normal';
+        const reasonEl = document.getElementById('ts-edit-reason');
+        if (reasonEl) {
+            reasonEl.value = rec?.editReason || '';
+            reasonEl.placeholder = (!rec && defaultStatus === 'folga')
+                ? 'Ex: Folga semanal / compensatória'
+                : 'Ex: Esqueceu de registrar retorno do almoço';
+        }
 
         const btnDelete = document.getElementById('ts-edit-delete-btn');
         if (btnDelete) btnDelete.style.display = rec ? 'inline-flex' : 'none';
@@ -894,6 +1122,8 @@ export const timesheetModule = {
         const users = this.teamUsersList || [];
         const userObj = users.find(u => u.id === userId);
         const docId = `${userId}_${dateVal}`;
+        const statusVal = document.getElementById('ts-edit-status').value || 'normal';
+        const rawReason = document.getElementById('ts-edit-reason').value.trim();
 
         const in1 = document.getElementById('ts-edit-in1').value || '';
         const out1 = document.getElementById('ts-edit-out1').value || '';
@@ -906,6 +1136,15 @@ export const timesheetModule = {
         if (in2) punches.push({ type: 'in', time: in2 });
         if (out2) punches.push({ type: 'out', time: out2 });
 
+        const existingLocal = (this.timesheetRecords || []).find(r => r.id === docId) || null;
+        let existingDoc = existingLocal;
+        if (!existingDoc) {
+            try {
+                const snap = await db.collection('time_records').doc(docId).get();
+                if (snap.exists) existingDoc = { id: snap.id, ...snap.data() };
+            } catch (e) {}
+        }
+
         const payload = {
             userId,
             userName: userObj?.name || 'Colaborador',
@@ -917,15 +1156,26 @@ export const timesheetModule = {
             lunchOut: (in2 || out2) ? out1 : '',
             lunchIn: in2,
             clockOut: out2 || out1,
-            statusNote: document.getElementById('ts-edit-status').value || 'normal',
-            editReason: document.getElementById('ts-edit-reason').value.trim() || 'Ajuste manual pelo Administrador',
+            statusNote: statusVal,
+            editReason: rawReason || (statusVal === 'folga' ? 'Folga registrada pelo Administrador' : 'Ajuste manual pelo Administrador'),
             editedBy: this.currentUserProfile?.name || 'Admin',
             updatedAt: firebase.firestore.FieldValue.serverTimestamp()
         };
 
+        // Preserva o snapshot antigo se o dia já existia; se for novo, congela a regra vigente naquela data
+        if (!existingDoc || !existingDoc.appliedRules) {
+            const refRecord = existingDoc ? { ...existingDoc, date: dateVal, punches } : { date: dateVal, punches, createdAt: new Date().toISOString() };
+            payload.appliedRules = this.buildAppliedRulesSnapshot(userObj, refRecord);
+        }
+        if (!existingDoc || !existingDoc.createdAt) {
+            payload.createdAt = new Date().toISOString();
+        }
+
         try {
             await db.collection('time_records').doc(docId).set(payload, { merge: true });
-            if (typeof this.showToast === 'function') this.showToast('Registro de ponto salvo com sucesso!', 'success');
+            if (typeof this.showToast === 'function') {
+                this.showToast(statusVal === 'folga' ? 'Folga registrada com sucesso!' : 'Registro de ponto salvo com sucesso!', 'success');
+            }
             this.closeEditTimesheetModal();
             this.loadTeamTimesheet();
         } catch (e) {
@@ -988,6 +1238,7 @@ export const timesheetModule = {
         const wdVal = document.getElementById('ts-cfg-weekday')?.value || '08:00';
         const satVal = document.getElementById('ts-cfg-saturday')?.value || '04:00';
         const divisorVal = parseFloat(document.getElementById('ts-cfg-monthly-divisor')?.value) || 220;
+        const nowIso = new Date().toISOString();
 
         const newCfg = {
             defaultWeekdayHours: wdVal,
@@ -999,15 +1250,45 @@ export const timesheetModule = {
             compensateDeficits: !!document.getElementById('ts-cfg-compensate-deficits')?.checked,
             managersCanView: !!document.getElementById('ts-cfg-managers-view').checked,
             managersCanSeeValues: !!document.getElementById('ts-cfg-managers-values').checked,
-            updatedAt: new Date().toISOString()
+            updatedAt: nowIso
         };
+
+        // Versiona as regras de cálculo por data/hora de vigência para não recalcular o passado
+        const prevCalc = this.extractGlobalCalcRules(this.timesheetConfig);
+        const nextCalc = this.extractGlobalCalcRules(newCfg);
+        const calcChanged = JSON.stringify(prevCalc) !== JSON.stringify(nextCalc);
+        if (calcChanged) {
+            const history = Array.isArray(this.timesheetConfig?.rulesHistory)
+                ? [...this.timesheetConfig.rulesHistory]
+                : [];
+            if (history.length === 0) {
+                history.push({
+                    effectiveFrom: '1970-01-01',
+                    changedAt: '1970-01-01T00:00:00.000Z',
+                    ...prevCalc
+                });
+            }
+            history.push({
+                effectiveFrom: this.getLocalDateISO(),
+                changedAt: nowIso,
+                ...nextCalc
+            });
+            newCfg.rulesHistory = history;
+        }
 
         try {
             await db.collection('settings').doc('timesheet_config').set(newCfg, { merge: true });
             this.timesheetConfig = { ...this.timesheetConfig, ...newCfg };
             this.updateTimesheetDivisorInfo();
             this.renderTimesheetUsersConfigTable();
-            if (typeof this.showToast === 'function') this.showToast('Regras de ponto salvas com sucesso!', 'success');
+            if (typeof this.showToast === 'function') {
+                this.showToast(
+                    calcChanged
+                        ? 'Regras salvas! Aplicadas apenas aos novos registros (histórico passado preservado).'
+                        : 'Regras de ponto salvas com sucesso!',
+                    'success'
+                );
+            }
         } catch (e) {
             console.error('Erro ao salvar configurações de ponto:', e);
             if (typeof this.showToast === 'function') this.showToast('Erro ao salvar regras: ' + e.message, 'error');
@@ -1075,11 +1356,39 @@ export const timesheetModule = {
             updateData.canViewTimesheet = !!permEl.checked;
         }
 
+        const localUser = (this.teamUsersList || []).find(u => u.id === userId) || {};
+        const prevUserCalc = this.extractUserCalcRules(localUser);
+        const nextUserCalc = this.extractUserCalcRules({ ...localUser, ...updateData });
+        const userCalcChanged = JSON.stringify(prevUserCalc) !== JSON.stringify(nextUserCalc);
+        if (userCalcChanged) {
+            const nowIso = new Date().toISOString();
+            const uHistory = Array.isArray(localUser.rulesHistory) ? [...localUser.rulesHistory] : [];
+            if (uHistory.length === 0) {
+                uHistory.push({
+                    effectiveFrom: '1970-01-01',
+                    changedAt: '1970-01-01T00:00:00.000Z',
+                    ...prevUserCalc
+                });
+            }
+            uHistory.push({
+                effectiveFrom: this.getLocalDateISO(),
+                changedAt: nowIso,
+                ...nextUserCalc
+            });
+            updateData.rulesHistory = uHistory;
+        }
+
         try {
             await db.collection('users').doc(userId).set(updateData, { merge: true });
-            const localUser = (this.teamUsersList || []).find(u => u.id === userId);
-            if (localUser) Object.assign(localUser, updateData);
-            if (typeof this.showToast === 'function') this.showToast('Parâmetros do colaborador salvos!', 'success');
+            if (localUser && localUser.id) Object.assign(localUser, updateData);
+            if (typeof this.showToast === 'function') {
+                this.showToast(
+                    userCalcChanged
+                        ? 'Parâmetros salvos! Aplicados apenas aos novos registros do colaborador.'
+                        : 'Parâmetros do colaborador salvos!',
+                    'success'
+                );
+            }
         } catch (e) {
             console.error('Erro ao salvar parâmetros do colaborador:', e);
             if (typeof this.showToast === 'function') this.showToast('Erro ao salvar: ' + e.message, 'error');
@@ -1096,20 +1405,22 @@ export const timesheetModule = {
         }
         const showValues = this.canCurrentUserSeeTimesheetValues();
         const users = this.teamUsersList || [];
-        const headers = ['Data', 'Colaborador', 'Marcacoes', 'Trabalhado', 'Hora Extra', 'Status'];
+        const folgaMap = this.buildFolgaNumberMap(records);
+        const headers = ['Data', 'Colaborador', 'Marcacoes', 'Trabalhado', 'Hora Extra', 'Situacao'];
         if (showValues) headers.push('Valor H. Extra (R$)');
 
         const rows = [headers.join(';')];
         records.forEach(rec => {
-            const u = users.find(x => x.id === rec.userId) || { name: rec.userName };
+            const u = users.find(x => x.id === rec.userId) || { id: rec.userId, name: rec.userName };
             const m = this.calculateDayMetrics(rec, u);
+            const statusLabel = this.getStatusDisplayLabel(rec, m, folgaMap);
             const cols = [
                 rec.date || '',
                 `"${(u.name || rec.userName || '').replace(/"/g, '""')}"`,
                 `"${this.formatPunchesText(rec)}"`,
                 this.formatMinutes(m.workedMinutes),
                 m.overtimeMinutes > 0 ? this.formatMinutes(m.overtimeMinutes) : '00h 00m',
-                m.incomplete ? 'Incompleto' : (m.statusNote || 'normal')
+                `"${statusLabel}"`
             ];
             if (showValues) cols.push(m.overtimeValue.toFixed(2).replace('.', ','));
             rows.push(cols.join(';'));
@@ -1128,13 +1439,53 @@ export const timesheetModule = {
         URL.revokeObjectURL(url);
     },
 
-    printTimesheetReport() {
+    openPrintTimesheetModal() {
+        const overlay = document.getElementById('timesheet-print-overlay');
+        if (!overlay) {
+            this.printTimesheetReport('asc');
+            return;
+        }
         const records = this.timesheetRecords || [];
+        const sVal = document.getElementById('ts-team-start')?.value || '';
+        const eVal = document.getElementById('ts-team-end')?.value || '';
+        const periodTxt = (sVal && eVal) ? `${sVal.split('-').reverse().join('/')} até ${eVal.split('-').reverse().join('/')}` : this.getLocalMonthISO();
+        const summaryEl = document.getElementById('ts-print-summary-text');
+        if (summaryEl) {
+            summaryEl.innerHTML = `Período: <strong>${periodTxt}</strong> (${records.length} registro(s)). Escolha a ordem das datas para impressão:`;
+        }
+        overlay.classList.add('active');
+    },
+
+    closePrintTimesheetModal() {
+        const overlay = document.getElementById('timesheet-print-overlay');
+        if (overlay) overlay.classList.remove('active');
+    },
+
+    confirmPrintTimesheetReport() {
+        const selected = document.querySelector('input[name="ts-print-order"]:checked')?.value || 'asc';
+        this.closePrintTimesheetModal();
+        this.printTimesheetReport(selected);
+    },
+
+    printTimesheetReport(sortOrder = 'asc') {
+        const rawRecords = this.timesheetRecords || [];
         const users = this.teamUsersList || [];
         const showValues = this.canCurrentUserSeeTimesheetValues();
         const sVal = document.getElementById('ts-team-start')?.value || '';
         const eVal = document.getElementById('ts-team-end')?.value || '';
         const monthVal = (sVal && eVal) ? `${sVal.split('-').reverse().join('/')} até ${eVal.split('-').reverse().join('/')}` : this.getLocalMonthISO();
+
+        // Numera folgas sempre em ordem cronológica real (1ª Folga = data mais antiga)
+        const folgaMap = this.buildFolgaNumberMap(rawRecords);
+        const totalFolgas = Object.keys(folgaMap).length;
+
+        const records = [...rawRecords].sort((a, b) => {
+            const cmp = sortOrder === 'desc'
+                ? (b.date || '').localeCompare(a.date || '')
+                : (a.date || '').localeCompare(b.date || '');
+            if (cmp !== 0) return cmp;
+            return (a.userName || '').localeCompare(b.userName || '');
+        });
 
         let rowsHtml = '';
         let totalWorked = 0, totalOt = 0, totalVal = 0;
@@ -1146,7 +1497,7 @@ export const timesheetModule = {
             totalWorked += m.workedMinutes;
 
             if (!byUserPrint[rec.userId]) {
-                byUserPrint[rec.userId] = { userObj: u, overtime: 0, normalOvertime: 0, sundayOvertime: 0, deficit: 0, rawOvertimeValue: 0 };
+                byUserPrint[rec.userId] = { userObj: u, overtime: 0, normalOvertime: 0, sundayOvertime: 0, deficit: 0, rawOvertimeValue: 0, overtimeItems: [] };
             }
             const agg = byUserPrint[rec.userId];
             agg.overtime += m.overtimeMinutes;
@@ -1154,16 +1505,39 @@ export const timesheetModule = {
             else agg.normalOvertime += m.overtimeMinutes;
             agg.deficit += m.deficitMinutes;
             agg.rawOvertimeValue += m.overtimeValue;
+            if (m.overtimeMinutes > 0) {
+                agg.overtimeItems.push({
+                    date: rec.date || '',
+                    minutes: m.overtimeMinutes,
+                    ratePerMinute: m.overtimeValue / m.overtimeMinutes,
+                    isHolidayOrSunday: m.isHolidayOrSunday
+                });
+            }
 
             const [y, mo, d] = (rec.date || '').split('-');
+            const statusLabel = this.getStatusDisplayLabel(rec, m, folgaMap);
+            const isFolga = m.statusNote === 'folga';
+            const punchesTxt = this.formatPunchesText(rec);
+            const rowStyle = isFolga ? 'background: #F0F9FF;' : '';
+            const statusCellHtml = isFolga
+                ? `<strong style="color:#0369A1;">${statusLabel}</strong>`
+                : (m.statusNote === 'falta'
+                    ? '<strong style="color:#DC2626;">Falta</strong>'
+                    : (m.statusNote === 'atestado'
+                        ? '<strong style="color:#7C3AED;">Atestado</strong>'
+                        : (m.statusNote === 'feriado'
+                            ? '<strong style="color:#1D4ED8;">Feriado</strong>'
+                            : statusLabel)));
+
             rowsHtml += `
-                <tr>
+                <tr style="${rowStyle}">
                     <td>${d ? `${d}/${mo}/${y}` : rec.date}</td>
                     <td>${u.name || rec.userName || '-'}</td>
-                    <td>${this.formatPunchesText(rec)}</td>
+                    <td>${isFolga && punchesTxt === '-' ? `<strong style="color:#0369A1;">${statusLabel}</strong>` : punchesTxt}</td>
                     <td>${this.formatMinutes(m.workedMinutes)}</td>
                     <td>${m.overtimeMinutes > 0 ? '+' + this.formatMinutes(m.overtimeMinutes) : '-'}</td>
                     ${showValues ? `<td>R$ ${m.overtimeValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>` : ''}
+                    <td>${statusCellHtml}</td>
                 </tr>
             `;
         });
@@ -1174,6 +1548,7 @@ export const timesheetModule = {
             totalVal += t.payableOvertimeValue;
         });
 
+        const orderLabel = sortOrder === 'desc' ? 'Ordem Decrescente' : 'Ordem Crescente';
         const win = window.open('', '_blank');
         if (!win) return;
         win.document.write(`
@@ -1189,24 +1564,26 @@ export const timesheetModule = {
                     table { width: 100%; border-collapse: collapse; font-size: 12px; }
                     th, td { border: 1px solid #CBD5E1; padding: 8px; text-align: left; }
                     th { background: #F1F5F9; }
-                    .totals { margin-top: 16px; font-size: 14px; display: flex; gap: 24px; font-weight: bold; }
+                    .totals { margin-top: 16px; font-size: 14px; display: flex; flex-wrap: wrap; gap: 24px; font-weight: bold; }
                 </style>
             </head>
             <body>
                 <h2>Espelho de Ponto Mensal</h2>
-                <p>Competência: ${monthVal} &bull; Gerado em ${new Date().toLocaleString('pt-BR')}</p>
+                <p>Competência: ${monthVal} &bull; ${orderLabel} &bull; Gerado em ${new Date().toLocaleString('pt-BR')}</p>
                 <table>
                     <thead>
                         <tr>
                             <th>Data</th><th>Colaborador</th><th>Marcações (Entrada / Saída)</th><th>Trabalhado</th><th>H. Extra</th>
                             ${showValues ? '<th>Valor H. Extra</th>' : ''}
+                            <th>Situação</th>
                         </tr>
                     </thead>
-                    <tbody>${rowsHtml || '<tr><td colspan="6">Sem registros.</td></tr>'}</tbody>
+                    <tbody>${rowsHtml || `<tr><td colspan="${showValues ? 7 : 6}">Sem registros.</td></tr>`}</tbody>
                 </table>
                 <div class="totals">
                     <span>Total Trabalhado: ${this.formatMinutes(totalWorked)}</span>
                     <span>Total Horas Extras: +${this.formatMinutes(totalOt)}</span>
+                    ${totalFolgas > 0 ? `<span>Total de Folgas: ${totalFolgas}</span>` : ''}
                     ${showValues ? `<span>Total a Pagar (H. Extra): R$ ${totalVal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>` : ''}
                 </div>
                 <script>window.onload = () => { window.print(); };</script>
