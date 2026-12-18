@@ -657,6 +657,7 @@ export const timesheetModule = {
             const num = folgaMap[key];
             return num ? `${num}ª Folga` : 'Folga';
         }
+        if (metrics.statusNote === 'domingo') return 'Domingo';
         if (metrics.statusNote === 'falta') return 'Falta';
         if (metrics.statusNote === 'atestado') return 'Atestado';
         if (metrics.statusNote === 'feriado') return 'Feriado';
@@ -678,11 +679,11 @@ export const timesheetModule = {
         let isHolidayOrSunday = false;
         if (dayOfWeek === 6) {
             expectedMinutes = rates.saturdayMinutes;
-        } else if (dayOfWeek === 0 || statusNote === 'feriado') {
+        } else if (dayOfWeek === 0 || statusNote === 'domingo' || statusNote === 'feriado') {
             expectedMinutes = 0;
             isHolidayOrSunday = true;
         }
-        if (statusNote === 'folga' || statusNote === 'atestado') {
+        if (statusNote === 'folga' || statusNote === 'atestado' || statusNote === 'domingo' || statusNote === 'feriado') {
             expectedMinutes = 0;
         }
 
@@ -764,6 +765,7 @@ export const timesheetModule = {
                 let statusBadge = '<span style="background:#ECFDF5; color:#059669; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Normal</span>';
                 if (m.statusNote === 'falta') statusBadge = '<span style="background:#FEE2E2; color:#DC2626; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Falta</span>';
                 else if (m.statusNote === 'folga') statusBadge = `<span style="background:#E0F2FE; color:#0284C7; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">${statusLabel}</span>`;
+                else if (m.statusNote === 'domingo') statusBadge = '<span style="background:#F1F5F9; color:#475569; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Domingo</span>';
                 else if (m.statusNote === 'atestado') statusBadge = '<span style="background:#F3E8FF; color:#7C3AED; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Atestado</span>';
                 else if (m.statusNote === 'feriado') statusBadge = '<span style="background:#DBEAFE; color:#1D4ED8; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Feriado</span>';
                 else if (m.incomplete) statusBadge = '<span style="background:#FEF3C7; color:#D97706; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Incompleto</span>';
@@ -1057,6 +1059,7 @@ export const timesheetModule = {
                     let statusBadge = '<span style="background:#ECFDF5; color:#059669; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Normal</span>';
                     if (m.statusNote === 'falta') statusBadge = '<span style="background:#FEE2E2; color:#DC2626; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Falta</span>';
                     else if (m.statusNote === 'folga') statusBadge = `<span style="background:#E0F2FE; color:#0284C7; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">${statusLabel}</span>`;
+                    else if (m.statusNote === 'domingo') statusBadge = '<span style="background:#F1F5F9; color:#475569; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Domingo</span>';
                     else if (m.statusNote === 'atestado') statusBadge = '<span style="background:#F3E8FF; color:#7C3AED; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Atestado</span>';
                     else if (m.statusNote === 'feriado') statusBadge = '<span style="background:#DBEAFE; color:#1D4ED8; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Feriado</span>';
                     else if (m.incomplete) statusBadge = '<span style="background:#FEF3C7; color:#D97706; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Incompleto</span>';
@@ -1198,7 +1201,12 @@ export const timesheetModule = {
             lunchIn: in2,
             clockOut: out2 || out1,
             statusNote: statusVal,
-            editReason: rawReason || (statusVal === 'folga' ? 'Folga registrada pelo Administrador' : 'Ajuste manual pelo Administrador'),
+            editReason: rawReason || (
+                statusVal === 'folga' ? 'Folga registrada pelo Administrador' :
+                statusVal === 'domingo' ? 'Domingo (Descanso Semanal)' :
+                statusVal === 'feriado' ? 'Feriado' :
+                'Ajuste manual pelo Administrador'
+            ),
             editedBy: this.currentUserProfile?.name || 'Admin',
             updatedAt: firebase.firestore.FieldValue.serverTimestamp()
         };
@@ -1704,17 +1712,30 @@ export const timesheetModule = {
             const [y, mo, d] = (rec.date || '').split('-');
             const statusLabel = this.getStatusDisplayLabel(rec, m, folgaMap);
             const isFolga = m.statusNote === 'folga';
+            const isDomingo = m.statusNote === 'domingo';
+            const isFeriado = m.statusNote === 'feriado';
             const punchesTxt = this.formatPunchesText(rec);
-            const rowStyle = isFolga ? 'background: #F0F9FF;' : '';
+            const rowStyle = isFolga
+                ? 'background: #F0F9FF;'
+                : (isDomingo ? 'background: #F8FAFC;' : (isFeriado ? 'background: #EFF6FF;' : ''));
             const statusCellHtml = isFolga
                 ? `<strong style="color:#0369A1;">${statusLabel}</strong>`
-                : (m.statusNote === 'falta'
-                    ? '<strong style="color:#DC2626;">Falta</strong>'
-                    : (m.statusNote === 'atestado'
-                        ? '<strong style="color:#7C3AED;">Atestado</strong>'
-                        : (m.statusNote === 'feriado'
-                            ? '<strong style="color:#1D4ED8;">Feriado</strong>'
-                            : statusLabel)));
+                : (isDomingo
+                    ? '<strong style="color:#475569;">Domingo</strong>'
+                    : (m.statusNote === 'falta'
+                        ? '<strong style="color:#DC2626;">Falta</strong>'
+                        : (m.statusNote === 'atestado'
+                            ? '<strong style="color:#7C3AED;">Atestado</strong>'
+                            : (isFeriado
+                                ? '<strong style="color:#1D4ED8;">Feriado</strong>'
+                                : statusLabel))));
+            const punchesCellHtml = punchesTxt !== '-'
+                ? punchesTxt
+                : (isFolga
+                    ? `<strong style="color:#0369A1;">${statusLabel}</strong>`
+                    : (isDomingo
+                        ? '<strong style="color:#475569;">Domingo</strong>'
+                        : (isFeriado ? '<strong style="color:#1D4ED8;">Feriado</strong>' : '-')));
 
             const printDiffHtml = m.overtimeMinutes > 0
                 ? `<strong style="color:#059669;">+${this.formatMinutes(m.overtimeMinutes)}</strong>`
@@ -1724,7 +1745,7 @@ export const timesheetModule = {
                 <tr style="${rowStyle}">
                     <td>${d ? `${d}/${mo}/${y}` : rec.date}</td>
                     <td>${u.name || rec.userName || '-'}</td>
-                    <td>${isFolga && punchesTxt === '-' ? `<strong style="color:#0369A1;">${statusLabel}</strong>` : punchesTxt}</td>
+                    <td>${punchesCellHtml}</td>
                     <td>${this.formatMinutes(m.workedMinutes)}</td>
                     <td>${printDiffHtml}</td>
                     ${showValues ? `<td>R$ ${m.overtimeValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>` : ''}
