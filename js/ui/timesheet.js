@@ -768,12 +768,18 @@ export const timesheetModule = {
                 else if (m.statusNote === 'feriado') statusBadge = '<span style="background:#DBEAFE; color:#1D4ED8; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Feriado</span>';
                 else if (m.incomplete) statusBadge = '<span style="background:#FEF3C7; color:#D97706; padding:3px 8px; border-radius:4px; font-size:11px; font-weight:600;">Incompleto</span>';
 
+                const diffColor = m.overtimeMinutes > 0 ? '#10B981' : (m.deficitMinutes > 0 ? '#EF4444' : 'var(--text-muted)');
+                const diffWeight = (m.overtimeMinutes > 0 || m.deficitMinutes > 0) ? '700' : '400';
+                const diffText = m.overtimeMinutes > 0
+                    ? `+${this.formatMinutes(m.overtimeMinutes)}`
+                    : (m.deficitMinutes > 0 ? `-${this.formatMinutes(m.deficitMinutes)}` : '-');
+
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
                     <td><strong>${dateLabel}</strong> <small style="color:var(--text-muted);">(${weekBadge})</small></td>
                     <td>${this.formatPunchesHtml(rec)}</td>
                     <td><strong>${this.formatMinutes(m.workedMinutes)}</strong></td>
-                    <td style="color:${m.overtimeMinutes > 0 ? '#10B981' : 'var(--text-muted)'}; font-weight:${m.overtimeMinutes > 0 ? '700' : '400'};">${m.overtimeMinutes > 0 ? '+' + this.formatMinutes(m.overtimeMinutes) : '-'}</td>
+                    <td style="color:${diffColor}; font-weight:${diffWeight};">${diffText}</td>
                     <td>${statusBadge}${rec.editReason ? `<div style="font-size:10px; color:var(--text-muted); margin-top:2px;"><i class="fas fa-pen"></i> ${rec.editReason}</div>` : ''}</td>
                 `;
                 tbody.appendChild(tr);
@@ -1055,14 +1061,20 @@ export const timesheetModule = {
                     else if (m.statusNote === 'feriado') statusBadge = '<span style="background:#DBEAFE; color:#1D4ED8; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Feriado</span>';
                     else if (m.incomplete) statusBadge = '<span style="background:#FEF3C7; color:#D97706; padding:3px 7px; border-radius:4px; font-size:11px; font-weight:600;">Incompleto</span>';
 
+                    const diffColor = m.overtimeMinutes > 0 ? '#10B981' : (m.deficitMinutes > 0 ? '#EF4444' : 'var(--text-muted)');
+                    const diffWeight = (m.overtimeMinutes > 0 || m.deficitMinutes > 0) ? '700' : '400';
+                    const diffHtml = m.overtimeMinutes > 0
+                        ? `+${this.formatMinutes(m.overtimeMinutes)} <small>(${m.appliedPercent}%)</small>`
+                        : (m.deficitMinutes > 0 ? `-${this.formatMinutes(m.deficitMinutes)}` : '-');
+
                     const tr = document.createElement('tr');
                     tr.innerHTML = `
                         <td><strong>${dateLabel}</strong> <small style="color:var(--text-muted);">(${weekNames[m.dayOfWeek] || ''})</small></td>
                         <td><strong>${userObj.name || rec.userName || '-'}</strong></td>
                         <td>${this.formatPunchesHtml(rec)}</td>
                         <td><strong>${this.formatMinutes(m.workedMinutes)}</strong></td>
-                        <td style="color:${m.overtimeMinutes > 0 ? '#10B981' : 'var(--text-muted)'}; font-weight:${m.overtimeMinutes > 0 ? '700' : '400'};">
-                            ${m.overtimeMinutes > 0 ? `+${this.formatMinutes(m.overtimeMinutes)} <small>(${m.appliedPercent}%)</small>` : '-'}
+                        <td style="color:${diffColor}; font-weight:${diffWeight};">
+                            ${diffHtml}
                         </td>
                         <td class="ts-value-col" style="${showValues ? '' : 'display:none;'} font-weight:600; color:var(--primary);">
                             ${m.overtimeValue > 0 ? `R$ ${m.overtimeValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '-'}
@@ -1577,7 +1589,7 @@ export const timesheetModule = {
         const showValues = this.canCurrentUserSeeTimesheetValues();
         const users = this.teamUsersList || [];
         const folgaMap = this.buildFolgaNumberMap(records);
-        const headers = ['Data', 'Colaborador', 'Marcacoes', 'Trabalhado', 'Hora Extra', 'Situacao'];
+        const headers = ['Data', 'Colaborador', 'Marcacoes', 'Trabalhado', 'Extra / Debito', 'Situacao'];
         if (showValues) headers.push('Valor H. Extra (R$)');
 
         const rows = [headers.join(';')];
@@ -1585,12 +1597,15 @@ export const timesheetModule = {
             const u = users.find(x => x.id === rec.userId) || { id: rec.userId, name: rec.userName };
             const m = this.calculateDayMetrics(rec, u);
             const statusLabel = this.getStatusDisplayLabel(rec, m, folgaMap);
+            const diffCsv = m.overtimeMinutes > 0
+                ? `+${this.formatMinutes(m.overtimeMinutes)}`
+                : (m.deficitMinutes > 0 ? `-${this.formatMinutes(m.deficitMinutes)}` : '00h 00m');
             const cols = [
                 rec.date || '',
                 `"${(u.name || rec.userName || '').replace(/"/g, '""')}"`,
                 `"${this.formatPunchesText(rec)}"`,
                 this.formatMinutes(m.workedMinutes),
-                m.overtimeMinutes > 0 ? this.formatMinutes(m.overtimeMinutes) : '00h 00m',
+                diffCsv,
                 `"${statusLabel}"`
             ];
             if (showValues) cols.push(m.overtimeValue.toFixed(2).replace('.', ','));
@@ -1659,13 +1674,14 @@ export const timesheetModule = {
         });
 
         let rowsHtml = '';
-        let totalWorked = 0, totalOt = 0, totalVal = 0;
+        let totalWorked = 0, totalOt = 0, totalDeficit = 0, totalVal = 0;
         const byUserPrint = {};
 
         records.forEach(rec => {
             const u = users.find(x => x.id === rec.userId) || { id: rec.userId, name: rec.userName };
             const m = this.calculateDayMetrics(rec, u);
             totalWorked += m.workedMinutes;
+            totalDeficit += m.deficitMinutes;
 
             if (!byUserPrint[rec.userId]) {
                 byUserPrint[rec.userId] = { userObj: u, overtime: 0, normalOvertime: 0, sundayOvertime: 0, deficit: 0, rawOvertimeValue: 0, overtimeItems: [] };
@@ -1700,13 +1716,17 @@ export const timesheetModule = {
                             ? '<strong style="color:#1D4ED8;">Feriado</strong>'
                             : statusLabel)));
 
+            const printDiffHtml = m.overtimeMinutes > 0
+                ? `<strong style="color:#059669;">+${this.formatMinutes(m.overtimeMinutes)}</strong>`
+                : (m.deficitMinutes > 0 ? `<strong style="color:#DC2626;">-${this.formatMinutes(m.deficitMinutes)}</strong>` : '-');
+
             rowsHtml += `
                 <tr style="${rowStyle}">
                     <td>${d ? `${d}/${mo}/${y}` : rec.date}</td>
                     <td>${u.name || rec.userName || '-'}</td>
                     <td>${isFolga && punchesTxt === '-' ? `<strong style="color:#0369A1;">${statusLabel}</strong>` : punchesTxt}</td>
                     <td>${this.formatMinutes(m.workedMinutes)}</td>
-                    <td>${m.overtimeMinutes > 0 ? '+' + this.formatMinutes(m.overtimeMinutes) : '-'}</td>
+                    <td>${printDiffHtml}</td>
                     ${showValues ? `<td>R$ ${m.overtimeValue.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>` : ''}
                     <td>${statusCellHtml}</td>
                 </tr>
@@ -1744,7 +1764,7 @@ export const timesheetModule = {
                 <table>
                     <thead>
                         <tr>
-                            <th>Data</th><th>Colaborador</th><th>Marcações (Entrada / Saída)</th><th>Trabalhado</th><th>H. Extra</th>
+                            <th>Data</th><th>Colaborador</th><th>Marcações (Entrada / Saída)</th><th>Trabalhado</th><th>Extra / Débito</th>
                             ${showValues ? '<th>Valor H. Extra</th>' : ''}
                             <th>Situação</th>
                         </tr>
@@ -1754,6 +1774,7 @@ export const timesheetModule = {
                 <div class="totals">
                     <span>Total Trabalhado: ${this.formatMinutes(totalWorked)}</span>
                     <span>Total Horas Extras: +${this.formatMinutes(totalOt)}</span>
+                    ${totalDeficit > 0 ? `<span style="color:#DC2626;">Total Débitos: -${this.formatMinutes(totalDeficit)}</span>` : ''}
                     ${totalFolgas > 0 ? `<span>Total de Folgas: ${totalFolgas}</span>` : ''}
                     ${showValues ? `<span>Total a Pagar (H. Extra): R$ ${totalVal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>` : ''}
                 </div>
