@@ -1669,9 +1669,18 @@ export const timesheetModule = {
         const eVal = document.getElementById('ts-team-end')?.value || '';
         const monthVal = (sVal && eVal) ? `${sVal.split('-').reverse().join('/')} até ${eVal.split('-').reverse().join('/')}` : this.getLocalMonthISO();
 
-        // Numera folgas sempre em ordem cronológica real (1ª Folga = data mais antiga)
+        // Numera folgas semanais sempre em ordem cronológica real (1ª Folga = data mais antiga)
+        // e soma também os domingos ("Folga Domingo") no Total de Folgas do rodapé
         const folgaMap = this.buildFolgaNumberMap(rawRecords);
-        const totalFolgas = Object.keys(folgaMap).length;
+        const totalFolgasSemanais = Object.keys(folgaMap).length;
+        const totalDomingos = rawRecords.filter(r => r && r.statusNote === 'domingo').length;
+        const totalFolgas = totalFolgasSemanais + totalDomingos;
+        let totalFolgasDetail = '';
+        if (totalDomingos > 0 && totalFolgasSemanais > 0) {
+            totalFolgasDetail = ` (${totalFolgasSemanais} ${totalFolgasSemanais === 1 ? 'semanal' : 'semanais'} + ${totalDomingos} ${totalDomingos === 1 ? 'domingo' : 'domingos'})`;
+        } else if (totalDomingos > 0) {
+            totalFolgasDetail = ` (${totalDomingos} ${totalDomingos === 1 ? 'domingo' : 'domingos'})`;
+        }
 
         const records = [...rawRecords].sort((a, b) => {
             const cmp = sortOrder === 'desc'
@@ -1796,7 +1805,7 @@ export const timesheetModule = {
                     <span>Total Trabalhado: ${this.formatMinutes(totalWorked)}</span>
                     <span>Total Horas Extras: +${this.formatMinutes(totalOt)}</span>
                     ${totalDeficit > 0 ? `<span style="color:#DC2626;">Total Débitos: -${this.formatMinutes(totalDeficit)}</span>` : ''}
-                    ${totalFolgas > 0 ? `<span>Total de Folgas: ${totalFolgas}</span>` : ''}
+                    ${totalFolgas > 0 ? `<span>Total de Folgas: ${totalFolgas}${totalFolgasDetail}</span>` : ''}
                     ${showValues ? `<span>Total a Pagar (H. Extra): R$ ${totalVal.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>` : ''}
                 </div>
                 <script>window.onload = () => { window.print(); };</script>
