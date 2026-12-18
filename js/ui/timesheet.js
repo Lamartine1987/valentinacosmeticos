@@ -542,40 +542,69 @@ export const timesheetModule = {
         };
     },
 
-    getUserTimesheetRates(userObj, record = null) {
-        // Prioridade 1: snapshot congelado no próprio registro de ponto (nunca muda após salvo)
-        if (record && record.appliedRules && typeof record.appliedRules === 'object') {
-            const snap = record.appliedRules;
-            const weekdayMinutes = typeof snap.weekdayMinutes === 'number' ? snap.weekdayMinutes : this.hoursValueToMinutes(snap.weekdayHours, 8 * 60);
-            const saturdayMinutes = typeof snap.saturdayMinutes === 'number' ? snap.saturdayMinutes : this.hoursValueToMinutes(snap.saturdayHours, 4 * 60);
-            const monthlyDivisor = parseFloat(snap.monthlyDivisor) || 220;
-            const salary = parseFloat(snap.salary) || 0;
-            const baseHourlyRate = typeof snap.baseHourlyRate === 'number' ? snap.baseHourlyRate : (salary > 0 ? salary / monthlyDivisor : 0);
-            const overtimePercent = snap.overtimePercent !== undefined && snap.overtimePercent !== null ? parseFloat(snap.overtimePercent) : 50;
-            const sundayPercent = snap.sundayPercent !== undefined && snap.sundayPercent !== null ? parseFloat(snap.sundayPercent) : 100;
-            const toleranceMinutes = snap.toleranceMinutes !== undefined && snap.toleranceMinutes !== null ? parseInt(snap.toleranceMinutes, 10) : 10;
+    getNormalizedGlobalRulesHistory() {
+        const cfg = this.timesheetConfig || {};
+        const raw = Array.isArray(cfg.rulesHistory) ? cfg.rulesHistory : [];
+        const byDate = {};
 
-            return {
-                weekdayMinutes,
-                saturdayMinutes,
-                weekdayHours: weekdayMinutes / 60,
-                saturdayHours: saturdayMinutes / 60,
-                monthlyDivisor,
-                salary,
-                baseHourlyRate,
-                overtimePercent,
-                sundayPercent,
-                toleranceMinutes
+        raw.forEach(entry => {
+            if (!entry) return;
+            const key = entry.effectiveFrom || '1970-01-01';
+            // Em caso de múltiplas entradas na mesma data, mantém a mais recente
+            if (!byDate[key] || (entry.changedAt || '') >= (byDate[key].changedAt || '')) {
+                byDate[key] = {
+                    effectiveFrom: key,
+                    changedAt: entry.changedAt || (key === '1970-01-01' ? '1970-01-01T00:00:00.000Z' : new Date().toISOString()),
+                    ...this.extractGlobalCalcRules(entry)
+                };
+            }
+        });
+
+        if (Object.keys(byDate).length === 0) {
+            byDate['1970-01-01'] = {
+                effectiveFrom: '1970-01-01',
+                changedAt: '1970-01-01T00:00:00.000Z',
+                ...this.extractGlobalCalcRules(cfg)
             };
         }
 
-        // Prioridade 2: para registros antigos sem snapshot, resolve pela regra vigente na data/hora do registro
-        const baseCfg = this.timesheetConfig || {};
-        const histGlobal = record ? this.pickHistoricalEntry(baseCfg.rulesHistory, record) : null;
-        const cfg = histGlobal ? { ...baseCfg, ...histGlobal } : baseCfg;
+        return Object.values(byDate).sort((a, b) => (a.effectiveFrom || '').localeCompare(b.effectiveFrom || ''));
+    },
 
-        const histUser = (record && userObj) ? this.pickHistoricalEntry(userObj.rulesHistory, record) : null;
-        const effectiveUser = histUser ? { ...userObj, ...histUser } : userObj;
+    pickEffectiveGlobalRuleForDate(dateISO) {
+        const history = this.getNormalizedGlobalRulesHistory();
+        const targetDate = dateISO || this.getLocalDateISO();
+        let chosen = history[0];
+        for (const entry of history) {
+            if ((entry.effectiveFrom || '1970-01-01') <= targetDate) {
+                chosen = entry;
+            }
+        }
+        return chosen;
+    },
+
+    formatISODateBR(iso) {
+        if (!iso || typeof iso !== 'string' || !iso.includes('-')) return iso || '';
+        const [y, m, d] = iso.split('-');
+        return `${d}/${m}/${y}`;
+    },
+
+    shiftISODate(iso, deltaDays) {
+        if (!iso || typeof iso !== 'string') return '';
+        const [y, m, d] = iso.split('-').map(Number);
+        if (isNaN(y) || isNaN(m) || isNaN(d)) return iso;
+        const dt = new Date(y, m - 1, d + deltaDays);
+        return this.getLocalDateISO(dt);
+    },
+
+    getUserTimesheetRates(userObj, record = null) {
+        // Resolve sempre a vigência global correspondente à data do registro (suporta vigência retroativa, atual e futura)
+        const baseCfg = this.timesheetConfig || {};
+        const targetDate = record?.date || this.getLocalDateISO();
+        const effectiveGlobal = this.pickEffectiveGlobalRuleForDate(targetDate);
+        const cfg = effectiveGlobal ? { ...baseCfg, ...effectiveGlobal } : baseCfg;
+
+        const effectiveUser = userObj;
 
         const defaultWeekdayMinutes = this.hoursValueToMinutes(cfg.defaultWeekdayHours, 8 * 60);
         const defaultSaturdayMinutes = this.hoursValueToMinutes(cfg.defaultSaturdayHours, 4 * 60);
@@ -1208,27 +1237,177 @@ export const timesheetModule = {
     updateTimesheetDivisorInfo() {
         const infoEl = document.getElementById('ts-cfg-divisor-info');
         if (!infoEl) return;
-        const divisor = parseFloat(this.timesheetConfig?.monthlyDivisor) || 220;
+        const activeRule = this.pickEffectiveGlobalRuleForDate(this.getLocalDateISO());
+        const divisor = parseFloat(activeRule?.monthlyDivisor) || parseFloat(this.timesheetConfig?.monthlyDivisor) || 220;
         const weekly = Math.round((divisor / 5) * 10) / 10;
         const weeklyStr = String(weekly).replace('.', ',');
-        infoEl.innerHTML = `O cálculo da hora normal usa <strong>Salário / ${divisor}h</strong> (equivalente a <strong>${weeklyStr}h semanais</strong> — ajustável em <em>Divisor Mensal</em> acima). Deixe os campos de jornada/adicional em branco para usar a regra geral.`;
+        infoEl.innerHTML = `O cálculo da hora normal usa <strong>Salário / ${divisor}h</strong> (equivalente a <strong>${weeklyStr}h semanais</strong> na regra vigente hoje — ajustável em <em>Divisor Mensal</em> acima). Deixe os campos de jornada/adicional em branco para usar a regra geral.`;
     },
 
-    populateTimesheetConfigForm() {
+    toggleTimesheetEffectiveDateField() {
+        const chk = document.getElementById('ts-cfg-use-effective-date');
+        const wrap = document.getElementById('ts-cfg-effective-date-wrap');
+        const dateInput = document.getElementById('ts-cfg-effective-from');
+        const banner = document.getElementById('ts-cfg-editing-banner');
+        const editingKey = document.getElementById('ts-cfg-editing-effective')?.value || '1970-01-01';
+        const isNewDated = !!chk?.checked;
+
+        if (wrap) wrap.style.display = isNewDated ? 'flex' : 'none';
+        if (dateInput) {
+            dateInput.required = isNewDated;
+            if (isNewDated && !dateInput.value) {
+                dateInput.value = this.getLocalDateISO();
+            }
+        }
+        if (banner) {
+            if (isNewDated) {
+                banner.innerHTML = `<i class="fas fa-info-circle" style="color:#0284C7;"></i> Ao salvar, será criada/atualizada uma <strong>nova vigência</strong> a partir da data escolhida acima, preservando os dias anteriores com a regra antiga.`;
+            } else {
+                const label = editingKey === '1970-01-01'
+                    ? '<strong>Regra Inicial</strong>'
+                    : `<strong>Vigência a partir de ${this.formatISODateBR(editingKey)}</strong>`;
+                banner.innerHTML = `<i class="fas fa-pen" style="color:#64748B;"></i> Editando atualmente: ${label}. Para criar uma regra nova sem mexer no passado, marque a caixa acima e escolha a data de início.`;
+            }
+        }
+    },
+
+    populateTimesheetConfigForm(targetEffectiveFrom = null) {
         const cfg = this.timesheetConfig || {};
+        const history = this.getNormalizedGlobalRulesHistory();
+        const todayISO = this.getLocalDateISO();
+        const activeEntry = targetEffectiveFrom
+            ? (history.find(h => h.effectiveFrom === targetEffectiveFrom) || history[history.length - 1])
+            : this.pickEffectiveGlobalRuleForDate(todayISO);
+
         const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
         const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
 
-        setVal('ts-cfg-weekday', this.hoursValueToHHMM(cfg.defaultWeekdayHours) || '08:00');
-        setVal('ts-cfg-saturday', this.hoursValueToHHMM(cfg.defaultSaturdayHours) || '04:00');
-        setVal('ts-cfg-monthly-divisor', cfg.monthlyDivisor ?? 220);
-        setVal('ts-cfg-tolerance', cfg.toleranceMinutes ?? 10);
-        setVal('ts-cfg-ot-percent', cfg.defaultOvertimePercent ?? 50);
-        setVal('ts-cfg-sun-percent', cfg.sundayOvertimePercent ?? 100);
+        setVal('ts-cfg-editing-effective', activeEntry?.effectiveFrom || '1970-01-01');
+        setVal('ts-cfg-weekday', this.hoursValueToHHMM(activeEntry?.defaultWeekdayHours ?? cfg.defaultWeekdayHours) || '08:00');
+        setVal('ts-cfg-saturday', this.hoursValueToHHMM(activeEntry?.defaultSaturdayHours ?? cfg.defaultSaturdayHours) || '04:00');
+        setVal('ts-cfg-monthly-divisor', activeEntry?.monthlyDivisor ?? cfg.monthlyDivisor ?? 220);
+        setVal('ts-cfg-tolerance', activeEntry?.toleranceMinutes ?? cfg.toleranceMinutes ?? 10);
+        setVal('ts-cfg-ot-percent', activeEntry?.defaultOvertimePercent ?? cfg.defaultOvertimePercent ?? 50);
+        setVal('ts-cfg-sun-percent', activeEntry?.sundayOvertimePercent ?? cfg.sundayOvertimePercent ?? 100);
+        setChk('ts-cfg-use-effective-date', false);
+        setVal('ts-cfg-effective-from', todayISO);
         setChk('ts-cfg-compensate-deficits', cfg.compensateDeficits !== false);
         setChk('ts-cfg-managers-view', cfg.managersCanView !== false);
         setChk('ts-cfg-managers-values', cfg.managersCanSeeValues !== false);
+
+        const cancelBtn = document.getElementById('ts-cfg-cancel-edit-btn');
+        if (cancelBtn) cancelBtn.style.display = targetEffectiveFrom ? 'inline-flex' : 'none';
+
+        this.toggleTimesheetEffectiveDateField();
         this.updateTimesheetDivisorInfo();
+        this.renderTimesheetVigenciasList();
+    },
+
+    renderTimesheetVigenciasList() {
+        const container = document.getElementById('ts-cfg-vigencias-list');
+        if (!container) return;
+        const history = this.getNormalizedGlobalRulesHistory();
+        const todayISO = this.getLocalDateISO();
+        const currentActive = this.pickEffectiveGlobalRuleForDate(todayISO);
+
+        container.innerHTML = history.map((entry, idx) => {
+            const nextEntry = history[idx + 1];
+            const isBase = entry.effectiveFrom === '1970-01-01';
+            const isActiveNow = currentActive && currentActive.effectiveFrom === entry.effectiveFrom;
+            const isFuture = !isBase && entry.effectiveFrom > todayISO;
+
+            let periodLabel = '';
+            if (isBase) {
+                periodLabel = nextEntry
+                    ? `Regra Inicial (até ${this.formatISODateBR(this.shiftISODate(nextEntry.effectiveFrom, -1))})`
+                    : 'Regra Inicial (todos os períodos)';
+            } else if (nextEntry) {
+                periodLabel = `${this.formatISODateBR(entry.effectiveFrom)} até ${this.formatISODateBR(this.shiftISODate(nextEntry.effectiveFrom, -1))}`;
+            } else {
+                periodLabel = `A partir de ${this.formatISODateBR(entry.effectiveFrom)}`;
+            }
+
+            let statusPill = '';
+            if (isActiveNow) {
+                statusPill = '<span style="background:#DCFCE7; color:#15803D; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700;">Vigente hoje</span>';
+            } else if (isFuture) {
+                statusPill = '<span style="background:#FEF3C7; color:#B45309; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700;">Agendada</span>';
+            } else {
+                statusPill = '<span style="background:#F1F5F9; color:#475569; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600;">Histórico</span>';
+            }
+
+            const wd = this.hoursValueToHHMM(entry.defaultWeekdayHours) || '08:00';
+            const sat = this.hoursValueToHHMM(entry.defaultSaturdayHours) || '04:00';
+            const div = parseFloat(entry.monthlyDivisor) || 220;
+            const weekly = String(Math.round((div / 5) * 10) / 10).replace('.', ',');
+
+            return `
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:10px 14px; border:1px solid ${isActiveNow ? '#86EFAC' : 'var(--border)'}; background:${isActiveNow ? '#F0FDF4' : '#F8FAFC'}; border-radius:8px;">
+                    <div style="display:flex; flex-direction:column; gap:4px;">
+                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                            <strong style="font-size:13px; color:var(--text-main);">${periodLabel}</strong>
+                            ${statusPill}
+                        </div>
+                        <div style="font-size:12px; color:var(--text-muted);">
+                            Seg–Sex: <strong>${wd}</strong> &bull; Sábado: <strong>${sat}</strong> &bull; Divisor: <strong>${div}h</strong> (${weekly}h/sem) &bull; Tol.: <strong>${entry.toleranceMinutes ?? 10}m</strong> &bull; Extra: <strong>${entry.defaultOvertimePercent ?? 50}%</strong> &bull; Dom/Fer: <strong>${entry.sundayOvertimePercent ?? 100}%</strong>
+                        </div>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:6px;">
+                        <button type="button" class="btn-secondary" onclick="app.editTimesheetVigencia('${entry.effectiveFrom}')" style="padding:5px 10px; font-size:12px; border:1px solid var(--border); background:white; border-radius:6px; cursor:pointer;">
+                            <i class="fas fa-pen" style="color:#3B82F6;"></i> Editar
+                        </button>
+                        ${!isBase ? `
+                            <button type="button" class="btn-secondary" onclick="app.deleteTimesheetVigencia('${entry.effectiveFrom}')" style="padding:5px 10px; font-size:12px; border:1px solid #FECACA; background:#FEF2F2; color:#DC2626; border-radius:6px; cursor:pointer;">
+                                <i class="fas fa-trash"></i> Excluir
+                            </button>
+                        ` : ''}
+                    </div>
+                </div>
+            `;
+        }).join('');
+    },
+
+    editTimesheetVigencia(effectiveFrom) {
+        this.populateTimesheetConfigForm(effectiveFrom);
+        const pane = document.getElementById('ts-pane-config');
+        if (pane) pane.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    },
+
+    cancelEditTimesheetVigencia() {
+        this.populateTimesheetConfigForm(null);
+    },
+
+    async deleteTimesheetVigencia(effectiveFrom) {
+        if (this.currentUserProfile?.role !== 'admin') return;
+        if (!effectiveFrom || effectiveFrom === '1970-01-01') return;
+
+        this.confirmAction(
+            'Excluir Vigência de Regra',
+            `Deseja excluir a regra com vigência a partir de ${this.formatISODateBR(effectiveFrom)}? Os dias a partir dessa data passarão a usar a vigência anterior.`,
+            async () => {
+                const history = this.getNormalizedGlobalRulesHistory().filter(h => h.effectiveFrom !== effectiveFrom);
+                const todayISO = this.getLocalDateISO();
+                let active = history[0];
+                for (const h of history) {
+                    if (h.effectiveFrom <= todayISO) active = h;
+                }
+                const payload = {
+                    ...this.extractGlobalCalcRules(active),
+                    rulesHistory: history,
+                    updatedAt: new Date().toISOString()
+                };
+                try {
+                    await db.collection('settings').doc('timesheet_config').set(payload, { merge: true });
+                    this.timesheetConfig = { ...this.timesheetConfig, ...payload };
+                    this.populateTimesheetConfigForm();
+                    this.renderTimesheetUsersConfigTable();
+                    if (typeof this.showToast === 'function') this.showToast('Vigência excluída com sucesso!', 'success');
+                } catch (e) {
+                    console.error('Erro ao excluir vigência:', e);
+                    if (typeof this.showToast === 'function') this.showToast('Erro ao excluir vigência: ' + e.message, 'error');
+                }
+            }
+        );
     },
 
     async saveTimesheetGlobalConfig(event) {
@@ -1238,56 +1417,72 @@ export const timesheetModule = {
         const wdVal = document.getElementById('ts-cfg-weekday')?.value || '08:00';
         const satVal = document.getElementById('ts-cfg-saturday')?.value || '04:00';
         const divisorVal = parseFloat(document.getElementById('ts-cfg-monthly-divisor')?.value) || 220;
+        const tolVal = parseInt(document.getElementById('ts-cfg-tolerance').value, 10) || 0;
+        const otVal = parseFloat(document.getElementById('ts-cfg-ot-percent').value) ?? 50;
+        const sunVal = parseFloat(document.getElementById('ts-cfg-sun-percent').value) ?? 100;
+        const useEffectiveDate = !!document.getElementById('ts-cfg-use-effective-date')?.checked;
+        const effectiveDateInput = document.getElementById('ts-cfg-effective-from')?.value || '';
+        const editingEffective = document.getElementById('ts-cfg-editing-effective')?.value || '1970-01-01';
         const nowIso = new Date().toISOString();
 
-        const newCfg = {
+        if (useEffectiveDate && !effectiveDateInput) {
+            if (typeof this.showToast === 'function') this.showToast('Escolha a data de início da nova regra.', 'error');
+            return;
+        }
+
+        const ruleData = {
             defaultWeekdayHours: wdVal,
             defaultSaturdayHours: satVal,
             monthlyDivisor: divisorVal,
-            toleranceMinutes: parseInt(document.getElementById('ts-cfg-tolerance').value, 10) || 0,
-            defaultOvertimePercent: parseFloat(document.getElementById('ts-cfg-ot-percent').value) ?? 50,
-            sundayOvertimePercent: parseFloat(document.getElementById('ts-cfg-sun-percent').value) ?? 100,
+            toleranceMinutes: tolVal,
+            defaultOvertimePercent: otVal,
+            sundayOvertimePercent: sunVal
+        };
+
+        const targetKey = useEffectiveDate ? effectiveDateInput : editingEffective;
+        const history = this.getNormalizedGlobalRulesHistory();
+        const existingIdx = history.findIndex(h => h.effectiveFrom === targetKey);
+        const newEntry = {
+            effectiveFrom: targetKey,
+            changedAt: nowIso,
+            ...ruleData
+        };
+
+        if (existingIdx >= 0) {
+            history[existingIdx] = newEntry;
+        } else {
+            history.push(newEntry);
+        }
+        history.sort((a, b) => (a.effectiveFrom || '').localeCompare(b.effectiveFrom || ''));
+
+        // Mantém os campos de topo sincronizados com a regra vigente na data de hoje
+        const todayISO = this.getLocalDateISO();
+        let activeRule = history[0];
+        for (const h of history) {
+            if (h.effectiveFrom <= todayISO) activeRule = h;
+        }
+
+        const newCfg = {
+            ...this.extractGlobalCalcRules(activeRule),
+            rulesHistory: history,
             compensateDeficits: !!document.getElementById('ts-cfg-compensate-deficits')?.checked,
             managersCanView: !!document.getElementById('ts-cfg-managers-view').checked,
             managersCanSeeValues: !!document.getElementById('ts-cfg-managers-values').checked,
             updatedAt: nowIso
         };
 
-        // Versiona as regras de cálculo por data/hora de vigência para não recalcular o passado
-        const prevCalc = this.extractGlobalCalcRules(this.timesheetConfig);
-        const nextCalc = this.extractGlobalCalcRules(newCfg);
-        const calcChanged = JSON.stringify(prevCalc) !== JSON.stringify(nextCalc);
-        if (calcChanged) {
-            const history = Array.isArray(this.timesheetConfig?.rulesHistory)
-                ? [...this.timesheetConfig.rulesHistory]
-                : [];
-            if (history.length === 0) {
-                history.push({
-                    effectiveFrom: '1970-01-01',
-                    changedAt: '1970-01-01T00:00:00.000Z',
-                    ...prevCalc
-                });
-            }
-            history.push({
-                effectiveFrom: this.getLocalDateISO(),
-                changedAt: nowIso,
-                ...nextCalc
-            });
-            newCfg.rulesHistory = history;
-        }
-
         try {
             await db.collection('settings').doc('timesheet_config').set(newCfg, { merge: true });
             this.timesheetConfig = { ...this.timesheetConfig, ...newCfg };
-            this.updateTimesheetDivisorInfo();
+            this.populateTimesheetConfigForm();
             this.renderTimesheetUsersConfigTable();
             if (typeof this.showToast === 'function') {
-                this.showToast(
-                    calcChanged
-                        ? 'Regras salvas! Aplicadas apenas aos novos registros (histórico passado preservado).'
-                        : 'Regras de ponto salvas com sucesso!',
-                    'success'
-                );
+                const msg = useEffectiveDate
+                    ? `Nova regra salva com vigência a partir de ${this.formatISODateBR(targetKey)}!`
+                    : (targetKey === '1970-01-01'
+                        ? 'Regra Inicial atualizada com sucesso!'
+                        : `Vigência de ${this.formatISODateBR(targetKey)} atualizada com sucesso!`);
+                this.showToast(msg, 'success');
             }
         } catch (e) {
             console.error('Erro ao salvar configurações de ponto:', e);
@@ -1350,44 +1545,20 @@ export const timesheetModule = {
             salary: salVal !== '' ? parseFloat(salVal) : null,
             overtimePercent: otVal !== '' ? parseFloat(otVal) : null,
             weekdayHours: wdVal !== '' ? wdVal : null,
-            saturdayHours: satVal !== '' ? satVal : null
+            saturdayHours: satVal !== '' ? satVal : null,
+            rulesHistory: null
         };
         if (permEl) {
             updateData.canViewTimesheet = !!permEl.checked;
         }
 
         const localUser = (this.teamUsersList || []).find(u => u.id === userId) || {};
-        const prevUserCalc = this.extractUserCalcRules(localUser);
-        const nextUserCalc = this.extractUserCalcRules({ ...localUser, ...updateData });
-        const userCalcChanged = JSON.stringify(prevUserCalc) !== JSON.stringify(nextUserCalc);
-        if (userCalcChanged) {
-            const nowIso = new Date().toISOString();
-            const uHistory = Array.isArray(localUser.rulesHistory) ? [...localUser.rulesHistory] : [];
-            if (uHistory.length === 0) {
-                uHistory.push({
-                    effectiveFrom: '1970-01-01',
-                    changedAt: '1970-01-01T00:00:00.000Z',
-                    ...prevUserCalc
-                });
-            }
-            uHistory.push({
-                effectiveFrom: this.getLocalDateISO(),
-                changedAt: nowIso,
-                ...nextUserCalc
-            });
-            updateData.rulesHistory = uHistory;
-        }
 
         try {
             await db.collection('users').doc(userId).set(updateData, { merge: true });
             if (localUser && localUser.id) Object.assign(localUser, updateData);
             if (typeof this.showToast === 'function') {
-                this.showToast(
-                    userCalcChanged
-                        ? 'Parâmetros salvos! Aplicados apenas aos novos registros do colaborador.'
-                        : 'Parâmetros do colaborador salvos!',
-                    'success'
-                );
+                this.showToast('Parâmetros do colaborador salvos!', 'success');
             }
         } catch (e) {
             console.error('Erro ao salvar parâmetros do colaborador:', e);
